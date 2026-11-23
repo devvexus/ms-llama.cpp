@@ -56,3 +56,14 @@ Follow a run with `gh run watch -R devvexus/ms-llama.cpp`; check the result with
   builds every package and uploads the release files as the workflow artifact `ms-release-dry-run`.
 - Every package carries LICENSE, NOTICE, THIRD-PARTY-NOTICES.txt and `licenses/`; the Windows packages also carry the Microsoft
   C++ runtime (msvcp140*.dll, vcruntime140*.dll) and libomp.dll with LICENSE-LLVM-OpenMP.
+
+## One CI pass per release (standard procedure)
+
+1. Open a pull request in the fork for the release candidate. Its CI is the gate; fix what fails.
+2. Push master with `[skip ci]` in the LAST commit's message (e.g. `ci : MoE release candidate [skip ci]`). GitHub then
+   starts no push workflows: no second run of the inherited upstream CI, and no automatic MS release either.
+3. Start the one release build by hand (a manual run ignores `[skip ci]`):
+   `gh workflow run ms-release.yml -R devvexus/ms-llama.cpp --ref master`
+   This builds every package and publishes the pre-release `ms-b<N>` (about 2.5 h on GitHub's runners).
+4. Use `-f dry_run=true` before step 2 only when the packaging itself changed.
+No workflow file is edited for this, so upstream merges stay conflict-free.
