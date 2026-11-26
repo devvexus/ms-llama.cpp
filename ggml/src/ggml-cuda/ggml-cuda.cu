@@ -2210,6 +2210,22 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+// MUL_MAT_ID nodes with the same MS expert groups: the same map, and the same type and layout in each group (or no groups)
+static bool ggml_cuda_mul_mat_id_same_groups(const ggml_tensor * a, const ggml_tensor * b) {
+    const int n_groups = ggml_mul_mat_id_n_groups(a);
+    if (ggml_mul_mat_id_map(a) != ggml_mul_mat_id_map(b) || ggml_mul_mat_id_n_groups(b) != n_groups) {
+        return false;
+    }
+    for (int g = 1; g < n_groups; ++g) {
+        const ggml_tensor * ga = ggml_mul_mat_id_group(a, g);
+        const ggml_tensor * gb = ggml_mul_mat_id_group(b, g);
+        if (ga->type != gb->type || !ggml_are_same_shape(ga, gb) || !ggml_are_same_stride(ga, gb)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
@@ -2233,6 +2249,12 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
     if (!is_mul_mat && !is_mul_mat_id) {
+        return false;
+    }
+
+    // MS expert groups: only gate and up with the same groups, without biases or scales (they are per expert id)
+    if (is_mul_mat_id && (ggml_mul_mat_id_map(ffn_up) || ggml_mul_mat_id_map(ffn_gate)) &&
+            (has_bias || has_scale || !ggml_cuda_mul_mat_id_same_groups(ffn_up, ffn_gate))) {
         return false;
     }
 
@@ -2340,10 +2362,24 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+// groups_ok: the caller computes MS expert groups with ggml_cuda_mul_mat_vec_q_gate_up
+static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool groups_ok = false) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    if (const int n_groups = ggml_mul_mat_id_n_groups(tensor); n_groups > 1) {
+        if (!groups_ok) {
+            return false;
+        }
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        for (int g = 1; g < n_groups; ++g) {
+            const ggml_tensor * a = ggml_mul_mat_id_group(tensor, g);
+            if (!ggml_cuda_should_use_mmvq(a->type, cc, src1->ne[1]) || dst->ne[2] > get_mmvq_mmid_max_batch(a->type, cc)) {
+                return false;
+            }
+        }
+    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -2607,10 +2643,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
-// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization for the experts in src0
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
-    const ggml_tensor * src0 = dst->src[0];
+static bool ggml_cuda_mul_mat_id_needs_sync_src0(const ggml_tensor * dst, const ggml_tensor * src0, const int cc) {
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
@@ -2650,6 +2685,41 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
+// with MS expert groups: if any group needs the fallback, all groups take it
+static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+    for (int g = 0; g < ggml_mul_mat_id_n_groups(dst); ++g) {
+        if (ggml_cuda_mul_mat_id_needs_sync_src0(dst, ggml_mul_mat_id_group(dst, g), cc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// MUL_MAT_ID with MS expert groups (ggml_mul_mat_id_groups) on MMVQ or the MS tensor core kernel: one launch per group, each
+// computes the slots of the experts of its group (the expert of a slot is read once, in its own width)
+static bool ggml_cuda_mul_mat_id_groups(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const ggml_tensor * map  = ggml_mul_mat_id_map(dst);
+
+    if (ggml_cuda_mul_mat_id_needs_sync(dst, cc)) {
+        return false;
+    }
+    for (int g = 0; g < ggml_mul_mat_id_n_groups(dst); ++g) {
+        const ggml_tensor * src0 = ggml_mul_mat_id_group(dst, g);
+        if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+            ggml_cuda_mm_fusion_args_host fusion{};
+            fusion.expert_map   = map;
+            fusion.expert_group = g;
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, &fusion);
+        } else {
+            GGML_ASSERT(ggml_cuda_should_use_mmms_id(src0, src1, ids, dst, cc));
+            ggml_cuda_mul_mat_ms_id(ctx, src0, src1, ids, dst, map, g);
+        }
+    }
+    return true;
+}
+
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2663,8 +2733,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
+    const ggml_tensor * map = ggml_mul_mat_id_map(dst);
+    if (map != nullptr && ggml_cuda_mul_mat_id_groups(ctx, dst, cc)) {
+        return;
+    }
+
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    if (map == nullptr && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, cc);
 
@@ -2733,20 +2808,27 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
-    std::vector<int32_t> tokens_per_expert(ne02);
+    // with MS expert groups, expert i02 is matrix map[i02] & 0xFFFF of group map[i02] >> 16
+    const int64_t n_as = ggml_mul_mat_id_n_expert(dst);
+    std::vector<int32_t> map_host(map ? n_as : 0);
+
+    std::vector<int32_t> tokens_per_expert(n_as);
 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+    if (map) {
+        CUDA_CHECK(cudaMemcpyAsync(map_host.data(), map->data, n_as*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
+    for (int64_t i02 = 0; i02 < n_as; ++i02) { // expert matrices
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+                assert(expert_to_use >= 0 && expert_to_use < n_as);
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -2775,17 +2857,24 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
-    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+    for (int64_t i02 = 0; i02 < n_as; ++i02) {
         if (tokens_per_expert[i02] == 0) {
             continue;
         }
 
-        ggml_tensor src0_slice = *src0;
+        ggml_tensor * src0_i = dst->src[0]; // non-const pointer to src0
+        int64_t       i02_i  = i02;
+        if (map) {
+            src0_i = const_cast<ggml_tensor *>(ggml_mul_mat_id_group(dst, map_host[i02] >> 16));
+            i02_i  = map_host[i02] & 0xFFFF;
+        }
+
+        ggml_tensor src0_slice = *src0_i;
         src0_slice.ne[2]    = 1;
         src0_slice.nb[3]    = src0_slice.nb[2];
         src0_slice.op       = GGML_OP_VIEW;
-        src0_slice.view_src = dst->src[0]; // non-const pointer to src0
-        src0_slice.data     = (char *) src0->data + i02*nb02;
+        src0_slice.view_src = src0_i;
+        src0_slice.data     = (char *) src0_i->data + i02_i*src0_i->nb[2];
 
         ggml_tensor src1_slice;
         memset(&src1_slice, 0, sizeof(src1_slice));
@@ -4503,6 +4592,30 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// the fused gate/up mat-vec of the MUL_MAT_ID nodes up and gate (fusion.gate is the weight of gate); with MS expert groups
+// (the same in up and gate, see ggml_cuda_should_fuse_mul_mat) one launch per group, the shared expert in the first one
+static void ggml_cuda_mul_mat_vec_q_gate_up(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host & fusion) {
+    const ggml_tensor * map = ggml_mul_mat_id_map(up);
+    if (map == nullptr) {
+        ggml_cuda_mul_mat_vec_q(ctx, up->src[0], up->src[1], up->src[2], dst, &fusion);
+        return;
+    }
+    GGML_ASSERT(fusion.gate == gate->src[0] && ggml_cuda_mul_mat_id_same_groups(up, gate));
+    for (int g = 0; g < ggml_mul_mat_id_n_groups(up); ++g) {
+        ggml_cuda_mm_fusion_args_host f = fusion;
+        f.gate         = ggml_mul_mat_id_group(gate, g);
+        f.expert_map   = map;
+        f.expert_group = g;
+        if (g > 0) {
+            f.shared_up   = nullptr;
+            f.shared_gate = nullptr;
+            f.shared_dst  = nullptr;
+        }
+        ggml_cuda_mul_mat_vec_q(ctx, ggml_mul_mat_id_group(up, g), up->src[1], up->src[2], dst, &f);
+    }
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -4514,7 +4627,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
-            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
+            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1], /*groups_ok =*/ true)) {
         const int outputs[] = { i + 2, i + 5 };
         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
             ggml_tensor * routed = cgraph->nodes[i + 2];
@@ -4527,7 +4640,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             fusion.shared_up = shared->src[1]->src[0];
             fusion.shared_gate = shared->src[0]->src[0];
             fusion.shared_dst = shared;
-            ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
+            ggml_cuda_mul_mat_vec_q_gate_up(*cuda_ctx, up, routed->src[0], routed, fusion);
             return 5;
         }
     }
@@ -5087,13 +5200,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, /*groups_ok =*/ true)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                ggml_cuda_mul_mat_vec_q_gate_up(*cuda_ctx, up, gate, glu, fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -6498,6 +6611,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
                 if (prec_src1 == GGML_PREC_BF16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
                     return false;
+                }
+                // MS expert groups: MS_C groups of contiguous rows
+                if (ggml_mul_mat_id_map(op)) {
+                    for (int g = 0; g < ggml_mul_mat_id_n_groups(op); ++g) {
+                        const ggml_tensor * ag = ggml_mul_mat_id_group(op, g);
+                        if (!ggml_cuda_type_is_ms_c(ag->type) || ag->nb[0] != ggml_element_size(ag)) {
+                            return false;
+                        }
+                    }
                 }
 #ifdef GGML_USE_MUSA
                 const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;

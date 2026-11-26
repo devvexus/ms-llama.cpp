@@ -1420,7 +1420,7 @@ static void mul_mat_ms_c_id_switch(ggml_backend_cuda_context & ctx, const int nw
 }
 
 void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        ggml_tensor * dst) {
+        ggml_tensor * dst, const ggml_tensor * expert_map, const int expert_group) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
@@ -1436,7 +1436,9 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     // column tile: the mean number of (token, slot) pairs per expert, rounded up to a tile width; GGML_CUDA_MMMS_ID_BN overrides
     static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
-    const int64_t mean   = (n_pairs + ne02 - 1)/ne02;
+    // with expert groups src0 holds the experts of one group: the mean is over all experts
+    const int64_t n_expert = expert_map ? expert_map->ne[0] : ne02;
+    const int64_t mean   = (n_pairs + n_expert - 1)/n_expert;
     const int     bn     = bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128 ? bn_env :
                            mean <= 16 ? 16 : mean <= 32 ? 32 : mean <= 64 ? 64 : 128;
     const int     nwarps = bn <= 32 ? 4 : 8;
@@ -1478,7 +1480,8 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int si1  = ids->nb[1] / sizeof(int32_t);
         const int sis1 = nb12 / nb11;
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_used, ne11, bn, si1, sis1, /*write_inverse =*/ false, stream);
+            ne02, ne12, n_used, ne11, bn, si1, sis1, /*write_inverse =*/ false, stream,
+            expert_map ? (const int32_t *) expert_map->data : nullptr, expert_group);
         CUDA_CHECK(cudaGetLastError());
     }
 

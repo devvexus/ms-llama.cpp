@@ -1568,6 +1568,9 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // MUL_MAT_ID with expert groups (ggml_mul_mat_id_groups): the map of the node, and the group that src0 (and gate) hold
+    const ggml_tensor * expert_map = nullptr;
+    int expert_group = 0;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1582,6 +1585,10 @@ struct ggml_cuda_mm_fusion_args_device {
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
     int64_t y_res = 0; // MS_C: the block_y16 data of y starts y_res q8_1 blocks after y
+    // MUL_MAT_ID expert groups: the launch computes the slots whose expert e has expert_map[e] >> 16 == expert_group,
+    // with the matrix expert_map[e] & 0xFFFF of src0, and leaves the other slots unwritten
+    const int32_t * expert_map = nullptr;
+    int32_t expert_group = 0;
 };
 
 // 16 bit activations of the MS_C mat-vec: 32 values with a float scale

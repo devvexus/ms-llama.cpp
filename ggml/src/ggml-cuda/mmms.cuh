@@ -10,8 +10,9 @@ void ggml_cuda_mul_mat_ms(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 // MUL_MAT_ID of MS_C experts on tensor cores (the batches after MMVQ): the (token, slot) pairs of each expert in column tiles
 bool ggml_cuda_should_use_mmms_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
 
+// with expert_map (MS expert groups) src0 is group expert_group, and only the slots of its experts are written
 void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        ggml_tensor * dst);
+        ggml_tensor * dst, const ggml_tensor * expert_map = nullptr, int expert_group = 0);
 
 // FFN gate and up of the same MS_C type in one kernel that writes glu(gate, up) (prompt batches)
 bool ggml_cuda_should_fuse_mul_mat_ms(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int cc);

@@ -786,6 +786,16 @@ static __global__ void mul_mat_vec_q(
 
     ggml_cuda_pdl_sync();
     channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+    // MS expert groups: only the slots of the experts of this group, by their index in the group
+    if constexpr (mmvq_is_ms_c(type) && ncols_dst == 1) {
+        if (ids && fusion.expert_map && !shared_expert) {
+            const int32_t m = (int32_t) channel_x < 0 ? -1 : fusion.expert_map[channel_x];
+            if (m < 0 || (m >> 16) != fusion.expert_group) {
+                return;
+            }
+            channel_x = m & 0xFFFF;
+        }
+    }
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
@@ -1093,7 +1103,17 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
-    const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    // MS expert groups: only the slots of the experts of this group, by their index in the group (one warp per token)
+    if constexpr (mmvq_is_ms_c(type)) {
+        if (fusion.expert_map && !shared_expert) {
+            const int32_t m = (int32_t) channel_x < 0 ? -1 : fusion.expert_map[channel_x];
+            if (m < 0 || (m >> 16) != fusion.expert_group) {
+                return;
+            }
+            channel_x = m & 0xFFFF;
+        }
+    }
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
@@ -1739,6 +1759,14 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+
+        if (fusion->expert_map) {
+            // biases and scales are per expert id, the kernel only knows the index in the group
+            GGML_ASSERT(ids && ggml_cuda_type_is_ms_c(src0->type) && fusion->expert_map->type == GGML_TYPE_I32);
+            GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale);
+            fusion_local.expert_map   = (const int32_t *) fusion->expert_map->data;
+            fusion_local.expert_group = fusion->expert_group;
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
