@@ -997,7 +997,11 @@ int main(void) {
 
     printf("MUL_MAT_ID with MS expert groups\n");
     test_mul_mat_id_groups(be, true);
-    if (ggml_backend_t be_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr)) {
+    ggml_backend_t be_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    if (be_gpu == nullptr) {
+        be_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+    }
+    if (be_gpu != nullptr) {
         test_mul_mat_id_groups(be_gpu, false);
         ggml_backend_free(be_gpu);
     } else {
