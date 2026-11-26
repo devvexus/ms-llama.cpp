@@ -3474,6 +3474,39 @@ struct ggml_tensor * ggml_mul_mat_id(
     return result;
 }
 
+struct ggml_tensor * ggml_mul_mat_id_groups(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * const * as,
+        int                   n_groups,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * map) {
+    GGML_ASSERT(n_groups >= 1 && n_groups <= GGML_MUL_MAT_ID_MAX_GROUPS);
+    if (n_groups == 1 && map == NULL) {
+        return ggml_mul_mat_id(ctx, as[0], b, ids);
+    }
+    GGML_ASSERT(map != NULL && map->type == GGML_TYPE_I32 && ggml_is_vector(map) && ggml_is_contiguous(map));
+
+    struct ggml_tensor * result = ggml_mul_mat_id(ctx, as[0], b, ids);
+
+    int64_t n_expert = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const struct ggml_tensor * a = as[g];
+        // the kernels of the groups are those of MS_C (one block layout per width)
+        GGML_ASSERT(a->type >= GGML_TYPE_MS_C1 && a->type <= GGML_TYPE_MS_C6);
+        GGML_ASSERT(!ggml_is_transposed(a) && a->ne[3] == 1);
+        GGML_ASSERT(a->ne[0] == as[0]->ne[0] && a->ne[1] == as[0]->ne[1]);
+        n_expert += a->ne[2];
+        if (g > 0) {
+            result->src[3 + g] = as[g];
+        }
+    }
+    GGML_ASSERT(map->ne[0] == n_expert);
+    result->src[3] = map;
+
+    return result;
+}
+
 // ggml_out_prod
 
 static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {

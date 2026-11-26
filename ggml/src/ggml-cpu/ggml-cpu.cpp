@@ -515,6 +515,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
 
             return max_bias == 0.0f;
         }
+        case GGML_OP_MUL_MAT_ID:
+            // MS expert groups: src1 is converted once for all groups, so they need the vec_dot_type of group 0
+            for (int g = 1; g < ggml_mul_mat_id_n_groups(op); ++g) {
+                const struct ggml_tensor * a = ggml_mul_mat_id_group(op, g);
+                if (ggml_get_type_traits_cpu(a->type)->vec_dot_type != ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
+                    (a->buffer && ggml_backend_cpu_is_extra_buffer_type(a->buffer->buft))) {
+                    return false;
+                }
+            }
+            return true;
         case GGML_OP_IM2COL_BACK:
             return src0->type == GGML_TYPE_F32 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
         case GGML_OP_GET_ROWS_BACK:
