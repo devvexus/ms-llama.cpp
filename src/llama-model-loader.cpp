@@ -1336,6 +1336,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // check overrides
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
+            // an MS expert group (blk.N.K.<g>.weight) goes where its group 0 (blk.N.K.weight) goes
+            if (tn.suffix != nullptr && tn.suffix[0] >= '1' && tn.suffix[0] <= '9' && strcmp(tn.suffix + 1, ".weight") == 0 &&
+                    (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
+                tensor_name = LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str();
+            }
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
