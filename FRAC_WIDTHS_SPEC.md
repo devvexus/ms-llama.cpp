@@ -2,6 +2,8 @@
 
 Status: stable (2026-11-26). Any later change gets a dated note at the top of this file.
 
+- 2026-11-26: engine notes added at the end of "Engine behaviour". The file format is unchanged.
+
 ## Idea
 
 A 3-D MoE expert tensor of one layer (`ffn_gate_exps`, `ffn_up_exps` or `ffn_down_exps`) may store its experts in up to
@@ -64,3 +66,11 @@ blk.3.ffn_gate_exps.weight  MS_C4  [2048, 512, 256]   (ungrouped, no key)
   expert is read once, in its own width (CPU and CUDA).
 - Older engines cannot load these files: they stop at load with
   `tensor 'blk.N.K.weight' has wrong shape; expected ..., n_expert, got ..., n_0` (group 0 has fewer experts).
+- Engine notes (implementation, not format):
+  - CUDA runs one launch per group (MMVQ for up to 8 tokens, the MS tensor core kernel above); a launch computes only the
+    slots whose expert is in its group. The fused gate+up(+GLU, +shared expert) mat-vec is used only when gate and up of a
+    layer have the same map and the same type in each group; otherwise gate and up run as two MUL_MAT_IDs and a GLU (as for
+    ungrouped gate and up of different types).
+  - Maps with the same content share one I32 tensor per buffer type; tensor overrides (`-ot`, `--n-cpu-moe`) match a group
+    by its base name `blk.N.K.weight`, so all groups of a kind go to one buffer type.
+  - Not supported with expert groups: the MoE cache (grouped layers are left out of it) and split mode `tensor` (load error).
