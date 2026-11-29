@@ -476,10 +476,16 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
             }
         };
 
+        // the words of the next chunk; ids (memory bound, few columns per weight): also those of the chunk after it
+        constexpr bool pf2 = ids;
         uint32_t wa[bl::nwl];
         uint32_t wb[bl::nwl];
         half2 da;
         half2 db;
+        [[maybe_unused]] uint32_t wa2[bl::nwl];
+        [[maybe_unused]] uint32_t wb2[bl::nwl];
+        [[maybe_unused]] half2 da2;
+        [[maybe_unused]] half2 db2;
         auto load_words = [&](const int kc) {
             const int ib = kc / cpb;
             const int c  = kc % cpb;
@@ -487,6 +493,14 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
             mmms_load_words<k>(xb, ib, c, t, wb);
             da = mmms_load_d(xa, ib, bl::bs);
             db = mmms_load_d(xb, ib, bl::bs);
+        };
+        auto load_words2 = [&](const int kc) {
+            const int ib = kc / cpb;
+            const int c  = kc % cpb;
+            mmms_load_words<k>(xa, ib, c, t, wa2);
+            mmms_load_words<k>(xb, ib, c, t, wb2);
+            da2 = mmms_load_d(xa, ib, bl::bs);
+            db2 = mmms_load_d(xb, ib, bl::bs);
         };
 
         float acc[ntn][4];
@@ -502,6 +516,9 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
         }
         mmms_cp_async_commit();
         load_words(kc0);
+        if constexpr (pf2) {
+            load_words2(min(kc0 + 1, kc1 - 1));
+        }
 
         for (int kc = kc0; kc < kc1; ++kc) {
             mmms_cp_async_wait<1>();
@@ -518,7 +535,18 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
             mmms_prep<k>(wb, kc % cpb, t, wnb);
             const half2 dca = da;
             const half2 dcb = db;
-            load_words(min(kc + 1, kc1 - 1));
+            if constexpr (pf2) {
+#pragma unroll
+                for (int i = 0; i < bl::nwl; ++i) {
+                    wa[i] = wa2[i];
+                    wb[i] = wb2[i];
+                }
+                da = da2;
+                db = db2;
+                load_words2(min(kc + 2, kc1 - 1));
+            } else {
+                load_words(min(kc + 1, kc1 - 1));
+            }
 
             const unsigned int ty = ty0 + (kc % MMMS_NSTAGES)*sbytes;
 
@@ -669,7 +697,7 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
 
 // k_up: the type of the up weights with glu (the gate and up warps run the body of their own type, the barriers match)
 template <int k, int k_up, int nwarps, int bn, bool acc_f16, bool glu = false, bool ids = false>
-static __global__ void __launch_bounds__(nwarps*WARP_SIZE)
+static __global__ void __launch_bounds__(nwarps*WARP_SIZE, ids ? (nwarps <= 4 ? 4 : 2) : 1)
 mul_mat_ms_c(const mmms_args a) {
     if constexpr (glu && k != k_up) {
         if (threadIdx.y >= nwarps/2) {
@@ -1422,7 +1450,7 @@ static void mul_mat_ms_c_id_switch(ggml_backend_cuda_context & ctx, const int nw
         else         { mul_mat_ms_c_launch<k, nw_, bn_, false, false, k, true>(ctx, a, /*stream_k =*/ false); } \
         return;                                                                                             \
     }
-    MMMS_ID_CASE(8, 128) MMMS_ID_CASE(8, 64) MMMS_ID_CASE(4, 32) MMMS_ID_CASE(4, 16)
+    MMMS_ID_CASE(8, 128) MMMS_ID_CASE(8, 64) MMMS_ID_CASE(4, 64) MMMS_ID_CASE(8, 32) MMMS_ID_CASE(4, 32) MMMS_ID_CASE(4, 16)
 #undef MMMS_ID_CASE
     GGML_ABORT("fatal error");
 }
@@ -1584,7 +1612,8 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const int64_t mean   = (n_pairs + n_expert - 1)/n_expert;
     const int     bn     = bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128 ? bn_env :
                            mean <= 16 ? 16 : mean <= 32 ? 32 : mean <= 64 ? 64 : 128;
-    const int     nwarps = bn <= 32 ? 4 : 8;
+    static const int nw_env = getenv("GGML_CUDA_MMMS_ID_NW") ? atoi(getenv("GGML_CUDA_MMMS_ID_NW")) : 0;
+    const int     nwarps = (nw_env == 4 || nw_env == 8) && (bn == 32 || bn == 64) ? nw_env : bn <= 32 ? 4 : 8;
     const bool    acc_f16 = mmms_use_f16_sums(ggml_cuda_get_device());
 
     // y: the src1 columns in their own order (a pair reads the column of its token and slot), kept for the next MUL_MAT_ID of
