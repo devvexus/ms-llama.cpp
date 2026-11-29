@@ -4630,6 +4630,18 @@ static void ggml_cuda_mul_mat_vec_q_gate_up(ggml_backend_cuda_context & ctx, con
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// whether the bytes of view a (any strides) and tensor b overlap: the CONT + rotation fusion reads a while it writes b, so it
+// runs only when the allocator placed them apart (an allocator dependency would change the buffer layout of the graph)
+static bool ggml_cuda_fwht_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    size_t a_ext = ggml_type_size(a->type);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        a_ext += (size_t) (a->ne[d] - 1)*a->nb[d];
+    }
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + a_ext;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -4794,7 +4806,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         (cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1] || cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i + 1]) &&
         ggml_are_same_shape(cgraph->nodes[i + 2], cgraph->nodes[i + 1]) &&
         ggml_cuda_should_fuse_cont_mul_fwht(node, cgraph->nodes[i + 2], cgraph->nodes[i + 4]) &&
-        getenv("GGML_CUDA_NO_CONT_ROT") == nullptr;
+        !ggml_cuda_fwht_overlaps(node->src[0], cgraph->nodes[i + 4]) && getenv("GGML_CUDA_NO_CONT_ROT") == nullptr;
     if (cont_rot || ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, {})) {
         const int i_mul = cont_rot ? i + 2 : i;
         ggml_tensor * mul_node = cgraph->nodes[i_mul];
@@ -5955,17 +5967,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             // Keep the input of the fused Hadamard rotation alive until its output, so that they cannot alias.
-            // With a CONT before it, the fused kernel reads the CONT source: keep that alive too.
-            if (cgraph->nodes[i]->op == GGML_OP_CONT && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
-                    cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] && ggml_cuda_mul_fwht_matches(cgraph, i + 2)) {
-                add_alloc_deps(i, i + 4);
-                const ggml_tensor * cs = cgraph->nodes[i]->src[0];
-                if (cs->view_src) {
-                    params->add_alloc_dep(params->user_data, cs->view_src, cgraph->nodes[i + 4]);
-                }
-                i += 4;
-                continue;
-            }
             if (ggml_cuda_mul_fwht_matches(cgraph, i)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
