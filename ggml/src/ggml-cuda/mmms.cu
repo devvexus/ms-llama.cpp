@@ -346,6 +346,9 @@ static __device__ __forceinline__ half2 mmms_load_d(const char * __restrict__ xr
 // and mul_mat_ms_c_fixup adds them in block order.
 #define MMMS_NSTAGES 3
 #define MMMS_SK_MIN_CHUNKS 8 // stream-k: fewest chunks per block
+#ifndef MMMS_DENSE_PF2
+#define MMMS_DENSE_PF2 0 // dense: the code words two chunks ahead too (GB10: no gain measured, 16 warps would spill)
+#endif
 
 template <int i, int n, typename F>
 static __device__ __forceinline__ void static_for(F && f) {
@@ -477,7 +480,7 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
         };
 
         // the words of the next chunk; ids (memory bound, few columns per weight): also those of the chunk after it
-        constexpr bool pf2 = ids;
+        constexpr bool pf2 = ids || (!glu && MMMS_DENSE_PF2 && nwarps <= 8);
         uint32_t wa[bl::nwl];
         uint32_t wb[bl::nwl];
         half2 da;
@@ -1872,6 +1875,116 @@ static bool mmms_y_hit(const ggml_backend_cuda_context & ctx, const ggml_tensor 
     return ctx.mmms_y_src == src1 && ctx.mmms_y_ids == ids_layout;
 }
 
+// GGML_CUDA_MMMS_EMU_A8=1|32 (measurement only): the f16 y of the exact path from activations rounded to E4M3 first, with a power of
+// two scale per column (1) or per 32 k values (32, as the block-scaled mxf8 MMA of sm_120): the accuracy of FP8 activations
+// against exact weights (an FP8-native value table) without an FP8 kernel. One block per column, values in natural k order.
+static __device__ __forceinline__ float mmms_emu_e4m3(const float x, const float s) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE
+    uint16_t q;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(q) : "f"(0.0f), "f"(x*s));
+    uint32_t r;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(q));
+    __half_raw hr;
+    hr.x = (unsigned short) (r & 0xFFFF);
+    return __half2float(__half(hr))/s;
+#else
+    GGML_UNUSED(s);
+    return x;
+#endif
+}
+
+static __device__ __forceinline__ float mmms_emu_scale(const float amax) {
+    int e = 0;
+    if (amax > 0.0f && isfinite(amax)) {
+        frexpf(amax, &e);
+        e = min(max(8 - e, -100), 100); // largest magnitude in [128, 256)
+    }
+    return ldexpf(1.0f, e/2)*ldexpf(1.0f, e - e/2);
+}
+
+#define MMMS_EMU_NT 256
+static __global__ void __launch_bounds__(MMMS_EMU_NT)
+mmms_convert_y_emu_a8(const float * __restrict__ x, half * __restrict__ y, float * __restrict__ inv_scale, const int blk,
+        const int ne10, const int ne11, const int ne11_pad, const int ne12, const int64_t s11, const int64_t s12, const int64_t s13) {
+    const int64_t col = blockIdx.x;
+    const int     i11 = col % ne11_pad;
+    const int     i12 = (col / ne11_pad) % ne12;
+    const int64_t i13 = (col / ne11_pad) / ne12;
+    const int     tid = threadIdx.x;
+    half * yc = y + col*ne10;
+    if (i11 >= ne11) {
+        for (int i = tid; i < ne10; i += MMMS_EMU_NT) {
+            yc[i] = __float2half(0.0f);
+        }
+        if (tid == 0) {
+            inv_scale[col] = 1.0f;
+        }
+        return;
+    }
+    const float * xc = x + i13*s13 + i12*s12 + i11*s11;
+    __shared__ float red[MMMS_EMU_NT/WARP_SIZE];
+    auto block_max = [&](float v) {
+        v = warp_reduce_max(v);
+        __syncthreads();
+        if (tid % WARP_SIZE == 0) {
+            red[tid / WARP_SIZE] = v;
+        }
+        __syncthreads();
+        v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < MMMS_EMU_NT/WARP_SIZE; ++w) {
+            v = fmaxf(v, red[w]);
+        }
+        return v;
+    };
+    // the E4M3 scale: per column (blk == 0) or per blk values (one warp lane group of blk = 32 values)
+    float sc = 1.0f;
+    if (blk == 0) {
+        float amax = 0.0f;
+        for (int i = tid; i < ne10; i += MMMS_EMU_NT) {
+            amax = fmaxf(amax, fabsf(xc[i]));
+        }
+        sc = mmms_emu_scale(block_max(amax));
+    }
+    // rounded values, then the column scale of mmms_convert_y on them
+    float amax2 = 0.0f;
+    for (int i0 = 0; i0 < ne10; i0 += MMMS_EMU_NT) {
+        const int i = i0 + tid;
+        float v = i < ne10 ? xc[i] : 0.0f;
+        float s = sc;
+        if (blk != 0) {
+            s = mmms_emu_scale(warp_reduce_max(fabsf(v))); // 32 consecutive values = one warp
+        }
+        if (i < ne10) {
+            amax2 = fmaxf(amax2, fabsf(mmms_emu_e4m3(v, s)));
+        }
+    }
+    amax2 = block_max(amax2);
+    int e = 0;
+    if (amax2 > 0.0f && isfinite(amax2)) {
+        frexpf(amax2, &e);
+        e = min(max(6 - e, -100), 100);
+    }
+    const float scale = ldexpf(1.0f, e/2)*ldexpf(1.0f, e - e/2);
+    if (tid == 0) {
+        inv_scale[col] = 1.0f/scale;
+    }
+    for (int i0 = 0; i0 < ne10; i0 += MMMS_EMU_NT) {
+        const int i = i0 + tid;
+        float v = i < ne10 ? xc[i] : 0.0f;
+        float s = sc;
+        if (blk != 0) {
+            s = mmms_emu_scale(warp_reduce_max(fabsf(v)));
+        }
+        if (i < ne10) {
+            // position of k value i in the k order of mmms_convert_y
+            const int p = i % MMMS_BK;
+            const int pos = i - p + 16*((p/4) % 4) + 2*(p/16) + 8*((p/2) % 2) + p % 2;
+            yc[pos] = __float2half_rn(mmms_emu_e4m3(v, s)*scale);
+        }
+    }
+}
+
 // src1 as the f16 y of the tensor core kernel: column (i13*ne12 + i12)*ne11_pad + i11, zero columns from ne11 to ne11_pad
 static void mmms_convert_y_cuda(const ggml_tensor * src1, half2 * y, float * inv_scale, const int64_t ne11_pad, cudaStream_t stream) {
     GGML_TENSOR_LOCALS(int64_t, ne1, src1, ne);
@@ -1972,6 +2085,19 @@ static void ggml_cuda_mul_mat_ms_impl(ggml_backend_cuda_context & ctx, const ggm
     float * inv_scale = (float *) (yb + y_size);
     if (!cached) {
         mmms_convert_y_cuda(src1, y, inv_scale, ne11_pad, stream);
+    }
+
+    // measurement only: FP8-rounded activations for the weights of at most GGML_CUDA_MMMS_EMU_A8_KMAX bits (default 4)
+    static const int emu_a8   = getenv("GGML_CUDA_MMMS_EMU_A8") ? atoi(getenv("GGML_CUDA_MMMS_EMU_A8")) : -1;
+    static const int emu_kmax = getenv("GGML_CUDA_MMMS_EMU_A8_KMAX") ? atoi(getenv("GGML_CUDA_MMMS_EMU_A8_KMAX")) : 4;
+    ggml_cuda_pool_alloc<char> y_emu(ctx.pool());
+    if (emu_a8 >= 0 && mmms_type_bits(src0->type) <= emu_kmax && (src0_up == nullptr || mmms_type_bits(src0_up->type) <= emu_kmax)) {
+        y_emu.alloc(y_alloc);
+        y         = (half2 *) y_emu.get();
+        inv_scale = (float *) (y_emu.get() + y_size);
+        mmms_convert_y_emu_a8<<<ne12*ne13*ne11_pad, MMMS_EMU_NT, 0, stream>>>((const float *) src1->data, (half *) y, inv_scale,
+            emu_a8 == 32 ? 32 : 0, ne10, ne11, ne11_pad, ne12, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float));
+        CUDA_CHECK(cudaGetLastError());
     }
 
     mmms_args a = {};

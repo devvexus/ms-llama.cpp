@@ -14735,11 +14735,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // qwen3.6-35b-a3b dense projections at prompt batches, MS_C against BF16 (NVIDIA's NVFP4 keeps them BF16):
     // q/qkv 8192 x 2048, gate 4096 x 2048, out 2048 x 4096
-    for (ggml_type type_a : {GGML_TYPE_MS_C4, GGML_TYPE_MS_C6, GGML_TYPE_BF16}) {
+    for (ggml_type type_a : {GGML_TYPE_MS_C4, GGML_TYPE_MS_C6, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
         for (int bs : {512, 2048}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 8192, bs, 2048, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, bs, 2048, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));
+            // Qwen3.8-27B: n_embd 5120, FFN 17408
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 17408, bs, 5120, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5120, bs, 17408, {1, 1}, {1, 1}));
         }
     }
 
