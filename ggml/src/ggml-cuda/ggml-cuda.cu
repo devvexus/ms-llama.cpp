@@ -78,6 +78,11 @@
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#define GGML_CUDA_HAS_NVTX
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -5490,6 +5495,30 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+// GGML_CUDA_NVTX=1: one NVTX range per graph node (name and op of the first node of a fusion), for kernel time per tensor in
+// Nsight Systems; with CUDA graphs the ranges mark the capture only, so profile with GGML_CUDA_DISABLE_GRAPHS=1
+static bool ggml_cuda_nvtx_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_NVTX") != nullptr;
+    return enabled;
+}
+
+static void ggml_cuda_nvtx_push(const ggml_tensor * node) {
+#ifdef GGML_CUDA_HAS_NVTX
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s|%s|%s|%s|%lld", node->name, ggml_op_desc(node), node->src[0] ? ggml_type_name(node->src[0]->type) : "-",
+        node->src[0] ? node->src[0]->name : "-", (long long) (node->src[1] ? node->src[1]->ne[1]*node->src[1]->ne[2] : 0));
+    nvtxRangePushA(buf);
+#else
+    GGML_UNUSED(node);
+#endif
+}
+
+static void ggml_cuda_nvtx_pop() {
+#ifdef GGML_CUDA_HAS_NVTX
+    nvtxRangePop();
+#endif
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -5648,9 +5677,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                const bool nvtx = ggml_cuda_nvtx_enabled();
+                if (nvtx) {
+                    ggml_cuda_nvtx_push(node);
+                }
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    if (nvtx) {
+                        ggml_cuda_nvtx_pop();
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -5678,6 +5714,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (nvtx) {
+                    ggml_cuda_nvtx_pop();
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
