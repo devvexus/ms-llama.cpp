@@ -2710,6 +2710,7 @@ static bool ggml_cuda_mul_mat_id_groups(ggml_backend_cuda_context & ctx, ggml_te
     if (ggml_cuda_mul_mat_id_needs_sync(dst, cc)) {
         return false;
     }
+    unsigned int mmms_mask = 0; // the groups on the MS tensor core kernel share one sort of the pairs
     for (int g = 0; g < ggml_mul_mat_id_n_groups(dst); ++g) {
         const ggml_tensor * src0 = ggml_mul_mat_id_group(dst, g);
         if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -2719,8 +2720,11 @@ static bool ggml_cuda_mul_mat_id_groups(ggml_backend_cuda_context & ctx, ggml_te
             ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, &fusion);
         } else {
             GGML_ASSERT(ggml_cuda_should_use_mmms_id(src0, src1, ids, dst, cc));
-            ggml_cuda_mul_mat_ms_id(ctx, src0, src1, ids, dst, map, g);
+            mmms_mask |= 1u << g;
         }
+    }
+    if (mmms_mask != 0) {
+        ggml_cuda_mul_mat_ms_id(ctx, dst, mmms_mask);
     }
     return true;
 }
@@ -2776,7 +2780,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         // MS_C experts, the batches after MMVQ
         if (ggml_cuda_should_use_mmms_id(src0, src1, ids, dst, cc)) {
-            ggml_cuda_mul_mat_ms_id(ctx, src0, src1, ids, dst);
+            ggml_cuda_mul_mat_ms_id(ctx, dst);
             return;
         }
 

@@ -459,6 +459,8 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
 
         const half2 * yz = a.y + ((int64_t) iz*a.ne11_pad + col0)*(a.ne00/2);
 
+        // ids: the columns of the n tile pairs that hold pairs (the y loads and mma of the others are skipped)
+        [[maybe_unused]] const int ncols_act = ids ? (ncols + 15)/16*16 : bn;
         auto load_y = [&](const int kc) {
             const unsigned int dst_tile = ty0 + (kc % MMMS_NSTAGES)*sbytes;
 #pragma unroll
@@ -466,6 +468,9 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
                 const int p    = i*nthr + tid;
                 const int col  = p / 8;
                 const int part = p % 8;
+                if (ids && col >= ncols_act) {
+                    continue;
+                }
                 const half2 * yc = ids ? a.y + (int64_t) ids_ycol[col]*(a.ne00/2) : yz + (int64_t) col*(a.ne00/2);
                 mmms_copy_16<(bn >= 64)>(dst_tile + (col*MMMS_SROW + 8*part)*sizeof(half), yc + kc*(MMMS_BK/2) + 4*part);
             }
@@ -545,6 +550,9 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
 
 #pragma unroll
                 for (int j = 0; j < ntn; j += 2) {
+                    if (ids && 8*j >= ncols_act) {
+                        break;
+                    }
                     // matrices: (tile j, k 0..7), (tile j, k 8..15), (tile j+1, k 0..7), (tile j+1, k 8..15) of step s
                     const int mi = lane / 8;
                     const int n  = 8*(j + mi/2) + lane % 8;
@@ -1419,12 +1427,148 @@ static void mul_mat_ms_c_id_switch(ggml_backend_cuda_context & ctx, const int nw
     GGML_ABORT("fatal error");
 }
 
-void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        ggml_tensor * dst, const ggml_tensor * expert_map, const int expert_group) {
+// Sorts the (token, slot) pairs of a MUL_MAT_ID by expert (by token within an expert) into ids_dst and writes the column tiles
+// of each expert group: the pairs of an expert in tiles of up to bn columns from its first pair (its weights are read once
+// per bn pairs, not once per tile seam it crosses), the experts in their order in the group, then empty tiles up to ntj[g].
+// One warp per expert, every block counts all pairs. The results do not depend on the tiling (each column is its own sum).
+#define MMMS_SORT_NT    1024
+#define MMMS_SORT_CHUNK 4096 // expert ids of the pairs per smem stage of the scan
+
+struct mmms_sort_args {
+    ggml_cuda_mm_id_tile_spec * tile_spec[GGML_MUL_MAT_ID_MAX_GROUPS]; // nullptr: the group is not computed here
+    int ntj[GGML_MUL_MAT_ID_MAX_GROUPS];
+    int n_exp[GGML_MUL_MAT_ID_MAX_GROUPS];
+    int n_groups;
+};
+
+static __global__ void __launch_bounds__(MMMS_SORT_NT)
+mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ expert_map, int32_t * __restrict__ ids_dst,
+        const mmms_sort_args sa, const int n_tokens, const int n_used, const int si1, const int n_expert, const int bn) {
+    extern __shared__ int sort_sm[];
+    int * hist  = sort_sm;                       // pairs per expert
+    int * off   = hist  + n_expert;              // first sorted pair of the expert
+    int * tbase = off   + n_expert;              // first tile of the expert in its group
+    int * inv   = tbase + n_expert;              // [group][index in the group] -> expert
+    int * chunk = inv   + sa.n_groups*n_expert;  // the expert ids of MMMS_SORT_CHUNK pairs
+
+    const int tid     = threadIdx.x;
+    const int lane    = tid % WARP_SIZE;
+    const int warp    = tid / WARP_SIZE;
+    const int n_pairs = n_tokens*n_used;
+
+    for (int e = tid; e < n_expert; e += MMMS_SORT_NT) {
+        hist[e] = 0;
+    }
+    for (int i = tid; i < sa.n_groups*n_expert; i += MMMS_SORT_NT) {
+        inv[i] = -1;
+    }
+    __syncthreads();
+    for (int i = tid; i < n_pairs; i += MMMS_SORT_NT) {
+        const int e = ids[(int64_t) (i / n_used)*si1 + i % n_used];
+        if (e >= 0 && e < n_expert) {
+            atomicAdd(&hist[e], 1);
+        }
+    }
+    for (int e = tid; e < n_expert; e += MMMS_SORT_NT) {
+        const int m = expert_map ? expert_map[e] : e;
+        if (m >= 0 && (m >> 16) < sa.n_groups && (m & 0xFFFF) < n_expert) {
+            inv[(m >> 16)*n_expert + (m & 0xFFFF)] = e;
+        }
+    }
+    __syncthreads();
+
+    // warp 0: the first pair of each expert; warp 1 + g: the first tile of each expert of group g, the empty tiles after the last
+    if (warp == 0) {
+        int carry = 0;
+        for (int e0 = 0; e0 < n_expert; e0 += WARP_SIZE) {
+            const int e = e0 + lane;
+            const int v = e < n_expert ? hist[e] : 0;
+            int x = v;
+#pragma unroll
+            for (int o = 1; o < WARP_SIZE; o *= 2) {
+                const int y = __shfl_up_sync(0xFFFFFFFF, x, o);
+                x += lane >= o ? y : 0;
+            }
+            if (e < n_expert) {
+                off[e] = carry + x - v;
+            }
+            carry += __shfl_sync(0xFFFFFFFF, x, WARP_SIZE - 1);
+        }
+    } else if (warp <= sa.n_groups && sa.tile_spec[warp - 1] != nullptr) {
+        const int g = warp - 1;
+        int carry = 0;
+        for (int l0 = 0; l0 < sa.n_exp[g]; l0 += WARP_SIZE) {
+            const int l = l0 + lane;
+            const int e = l < sa.n_exp[g] && l < n_expert ? inv[g*n_expert + l] : -1;
+            const int v = e >= 0 ? (hist[e] + bn - 1)/bn : 0;
+            int x = v;
+#pragma unroll
+            for (int o = 1; o < WARP_SIZE; o *= 2) {
+                const int y = __shfl_up_sync(0xFFFFFFFF, x, o);
+                x += lane >= o ? y : 0;
+            }
+            if (e >= 0) {
+                tbase[e] = carry + x - v;
+            }
+            carry += __shfl_sync(0xFFFFFFFF, x, WARP_SIZE - 1);
+        }
+        for (int j = carry + blockIdx.x*WARP_SIZE + lane; j < sa.ntj[g]; j += gridDim.x*WARP_SIZE) {
+            sa.tile_spec[g][j] = {0, 0, 0, 0};
+        }
+    }
+    __syncthreads();
+
+    // warp w: expert blockIdx.x*nwarps + w, its tiles and its sorted pairs
+    const int  e     = blockIdx.x*(MMMS_SORT_NT/WARP_SIZE) + warp;
+    const bool has_e = e < n_expert;
+    const int  cnt   = has_e ? hist[e] : 0;
+    const int  o     = has_e ? off[e]  : 0;
+    if (has_e) {
+        const int m = expert_map ? expert_map[e] : e;
+        const int g = m >> 16;
+        if (m >= 0 && g < sa.n_groups && sa.tile_spec[g] != nullptr) {
+            const int nt = (cnt + bn - 1)/bn;
+            const int tb = tbase[e];
+            for (int t = lane; t < nt; t += WARP_SIZE) {
+                sa.tile_spec[g][tb + t] = {m & 0xFFFF, o + t*bn, min(o + (t + 1)*bn, o + cnt), 0};
+            }
+        }
+    }
+    int done = 0;
+    for (int c0 = 0; c0 < n_pairs; c0 += MMMS_SORT_CHUNK) {
+        const int c1 = min(n_pairs, c0 + MMMS_SORT_CHUNK);
+        __syncthreads();
+        for (int i = c0 + tid; i < c1; i += MMMS_SORT_NT) {
+            chunk[i - c0] = ids[(int64_t) (i / n_used)*si1 + i % n_used];
+        }
+        __syncthreads();
+        if (done < cnt) {
+            for (int i0 = c0; i0 < c1; i0 += WARP_SIZE) {
+                const int  i   = i0 + lane;
+                const bool hit = i < c1 && chunk[i - c0] == e;
+                const unsigned int b = __ballot_sync(0xFFFFFFFF, hit);
+                if (hit) {
+                    ids_dst[o + done + __popc(b & ((1u << lane) - 1))] = i;
+                }
+                done += __popc(b);
+            }
+        }
+    }
+}
+
+// MUL_MAT_ID over the groups in group_mask (the groups of a node read the same y and the same sorted pairs): one sort, then one
+// launch per group
+void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const unsigned int group_mask) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const ggml_tensor * map  = ggml_mul_mat_id_map(dst);
+    const int n_groups = ggml_mul_mat_id_n_groups(dst);
+
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
-    GGML_ASSERT(nb00 == ggml_type_size(src0->type) && nb10 == sizeof(float) && nb0 == sizeof(float) && ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(nb10 == sizeof(float) && nb0 == sizeof(float) && ids->nb[0] == sizeof(int32_t));
     GGML_ASSERT(ne00 % QK_MS == 0 && ne00 == ne10);
     GGML_ASSERT(ne03 == 1 && ne13 == 1);
 
@@ -1436,8 +1580,7 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     // column tile: the mean number of (token, slot) pairs per expert, rounded up to a tile width; GGML_CUDA_MMMS_ID_BN overrides
     static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
-    // with expert groups src0 holds the experts of one group: the mean is over all experts
-    const int64_t n_expert = expert_map ? expert_map->ne[0] : ne02;
+    const int64_t n_expert = map ? map->ne[0] : ne02;
     const int64_t mean   = (n_pairs + n_expert - 1)/n_expert;
     const int     bn     = bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128 ? bn_env :
                            mean <= 16 ? 16 : mean <= 32 ? 32 : mean <= 64 ? 64 : 128;
@@ -1470,42 +1613,64 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
         mmms_convert_y_cuda(src1, y, inv_scale, ne11, stream);
     }
 
-    // the pairs sorted by expert, and the column tiles of each expert (empty tiles where negative ids leave seams unwritten)
-    const int ntj = (n_pairs + bn - 1)/bn + ne02;
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_pairs);
+    // the sorted pairs and the column tiles of each group
+    mmms_sort_args sa = {};
+    sa.n_groups = n_groups;
+    int ntj_total = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const ggml_tensor * s0 = ggml_mul_mat_id_group(dst, g);
+        sa.n_exp[g] = (int) s0->ne[2];
+        sa.ntj[g]   = (group_mask >> g) & 1 ? (n_pairs + bn - 1)/bn + (int) s0->ne[2] : 0;
+        ntj_total  += sa.ntj[g];
+    }
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_pairs);
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
-    CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), std::max(ntj_total, 1));
     {
-        const int si1  = ids->nb[1] / sizeof(int32_t);
-        const int sis1 = nb12 / nb11;
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_used, ne11, bn, si1, sis1, /*write_inverse =*/ false, stream,
-            expert_map ? (const int32_t *) expert_map->data : nullptr, expert_group);
+        int off = 0;
+        for (int g = 0; g < n_groups; ++g) {
+            sa.tile_spec[g] = sa.ntj[g] > 0 ? tile_spec.get() + off : nullptr;
+            off += sa.ntj[g];
+        }
+        const size_t nbytes = ((size_t) (3 + n_groups)*n_expert + MMMS_SORT_CHUNK)*sizeof(int);
+        const size_t smpbo  = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+        GGML_ASSERT(nbytes <= smpbo);
+        CUDA_SET_SHARED_MEMORY_LIMIT(mmms_ids_sort, smpbo);
+        const int nblocks = (int) ((n_expert + MMMS_SORT_NT/WARP_SIZE - 1)/(MMMS_SORT_NT/WARP_SIZE));
+        mmms_ids_sort<<<nblocks, MMMS_SORT_NT, nbytes, stream>>>((const int32_t *) ids->data,
+            map ? (const int32_t *) map->data : nullptr, ids_dst.get(), sa, (int) ne12, n_used, (int) (ids->nb[1]/sizeof(int32_t)),
+            (int) n_expert, bn);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    mmms_args a = {};
-    a.x = (const char *) src0->data; a.y = y; a.inv_scale = inv_scale; a.dst = (float *) dst->data; a.part = nullptr;
-    a.ne00 = ne00; a.ne01 = ne01; a.s01 = nb01; a.s02 = nb02; a.s03 = nb03;
-    a.ne1 = ne1; a.ne11_pad = ne11; a.ne12 = 1; a.ne13 = 1; a.r2 = 1; a.r3 = 1;
-    a.s1 = nb1/sizeof(float); a.s2 = nb2/sizeof(float); a.s3 = nb3/sizeof(float);
-    a.tile_spec = tile_spec.get(); a.ids_dst = ids_dst.get(); a.n_used = n_used; a.ne11_src = ne11;
-    a.ntiles_m = (ne01 + 16*nwarps - 1)/(16*nwarps);
-    a.ntiles_n = ntj;
-    a.ntiles   = a.ntiles_m*ntj;
+    for (int g = 0; g < n_groups; ++g) {
+        if (sa.tile_spec[g] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * s0 = ggml_mul_mat_id_group(dst, g);
+        GGML_ASSERT(s0->nb[0] == ggml_type_size(s0->type) && s0->ne[0] == ne00 && s0->ne[1] == ne01);
 
-    switch (src0->type) {
-        case GGML_TYPE_MS_C1: mul_mat_ms_c_id_switch<1>(ctx, nwarps, bn, acc_f16, a); break;
-        case GGML_TYPE_MS_C2: mul_mat_ms_c_id_switch<2>(ctx, nwarps, bn, acc_f16, a); break;
-        case GGML_TYPE_MS_C3: mul_mat_ms_c_id_switch<3>(ctx, nwarps, bn, acc_f16, a); break;
-        case GGML_TYPE_MS_C4: mul_mat_ms_c_id_switch<4>(ctx, nwarps, bn, acc_f16, a); break;
-        case GGML_TYPE_MS_C5: mul_mat_ms_c_id_switch<5>(ctx, nwarps, bn, acc_f16, a); break;
-        case GGML_TYPE_MS_C6: mul_mat_ms_c_id_switch<6>(ctx, nwarps, bn, acc_f16, a); break;
-        default:
-            GGML_ABORT("fatal error");
+        mmms_args a = {};
+        a.x = (const char *) s0->data; a.y = y; a.inv_scale = inv_scale; a.dst = (float *) dst->data; a.part = nullptr;
+        a.ne00 = ne00; a.ne01 = ne01; a.s01 = s0->nb[1]; a.s02 = s0->nb[2]; a.s03 = s0->nb[3];
+        a.ne1 = ne1; a.ne11_pad = ne11; a.ne12 = 1; a.ne13 = 1; a.r2 = 1; a.r3 = 1;
+        a.s1 = nb1/sizeof(float); a.s2 = nb2/sizeof(float); a.s3 = nb3/sizeof(float);
+        a.tile_spec = sa.tile_spec[g]; a.ids_dst = ids_dst.get(); a.n_used = n_used; a.ne11_src = ne11;
+        a.ntiles_m = (ne01 + 16*nwarps - 1)/(16*nwarps);
+        a.ntiles_n = sa.ntj[g];
+        a.ntiles   = a.ntiles_m*sa.ntj[g];
+
+        switch (s0->type) {
+            case GGML_TYPE_MS_C1: mul_mat_ms_c_id_switch<1>(ctx, nwarps, bn, acc_f16, a); break;
+            case GGML_TYPE_MS_C2: mul_mat_ms_c_id_switch<2>(ctx, nwarps, bn, acc_f16, a); break;
+            case GGML_TYPE_MS_C3: mul_mat_ms_c_id_switch<3>(ctx, nwarps, bn, acc_f16, a); break;
+            case GGML_TYPE_MS_C4: mul_mat_ms_c_id_switch<4>(ctx, nwarps, bn, acc_f16, a); break;
+            case GGML_TYPE_MS_C5: mul_mat_ms_c_id_switch<5>(ctx, nwarps, bn, acc_f16, a); break;
+            case GGML_TYPE_MS_C6: mul_mat_ms_c_id_switch<6>(ctx, nwarps, bn, acc_f16, a); break;
+            default:
+                GGML_ABORT("fatal error");
+        }
+        CUDA_CHECK(cudaGetLastError());
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 bool ggml_cuda_should_fuse_mul_mat_ms(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int cc) {
