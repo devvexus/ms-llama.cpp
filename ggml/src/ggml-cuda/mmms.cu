@@ -1,5 +1,6 @@
 #include "mmms.cuh"
 #include "mmvq.cuh"
+#include "quantize.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
 #include "cp-async.cuh"
@@ -392,7 +393,6 @@ template <int k, int nwarps, int bn, bool acc_f16, bool glu, bool ids>
 static __device__ __forceinline__ void mul_mat_ms_c_body(
         const mmms_args & a, const char * __restrict__ xw, const int64_t s01, const int64_t s02, const int64_t s03) {
 #if defined(TURING_MMA_AVAILABLE)
-    static_assert(!(glu && ids), "no gate/up fusion for MUL_MAT_ID");
     using bl = mmms_block<k>;
     constexpr int bm      = glu ? 8*nwarps : 16*nwarps;
     constexpr int nthr    = nwarps*WARP_SIZE;
@@ -452,7 +452,7 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
                 ids_pair[j] = pair;
             }
             __syncthreads();
-            x0 = xw + (int64_t) ts.expert*s02;
+            x0 = xw + (int64_t) (glu && warp >= nwarps/2 ? ts.padding : ts.expert)*s02; // glu: padding = the up expert
         }
         const char * xa = x0 + min(row0 + g + 0, a.ne01 - 1)*s01;
         const char * xb = x0 + min(row0 + g + 8, a.ne01 - 1)*s01;
@@ -638,7 +638,15 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
                         for (int l = 0; l < 4; ++l) {
                             const int m = tm*bm + mmms_out_row(wr, lane, l);
                             const int n = col0 + mmms_out_col(lane, h*nh + jj, l);
-                            if (m < a.ne01 && n < a.ne1) {
+                            if constexpr (ids) {
+                                if (m < a.ne01 && n < ncols) {
+                                    const int   pair = ids_pair[n];
+                                    const float is   = a.inv_scale[ids_ycol[n]];
+                                    const float gv   = xs[((wr*nh + jj)*4 + l)*WARP_SIZE + lane]*is;
+                                    a.dst[(int64_t) (pair / a.n_used)*a.s2 + (pair % a.n_used)*a.s1 + m] =
+                                        ggml_cuda_op_glu_single((ggml_glu_op) a.glu_op, gv, acc[h*nh + jj][l]*is, a.glu_limit);
+                                }
+                            } else if (m < a.ne01 && n < a.ne1) {
                                 const float is = a.inv_scale[(int64_t) iz*a.ne11_pad + n];
                                 const float gv = xs[((wr*nh + jj)*4 + l)*WARP_SIZE + lane]*is;
                                 dz[n*a.s1 + m] = ggml_cuda_op_glu_single((ggml_glu_op) a.glu_op, gv, acc[h*nh + jj][l]*is, a.glu_limit);
@@ -701,13 +709,13 @@ static __global__ void __launch_bounds__(nwarps*WARP_SIZE, ids ? (nwarps <= 4 ? 
 mul_mat_ms_c(const mmms_args a) {
     if constexpr (glu && k != k_up) {
         if (threadIdx.y >= nwarps/2) {
-            mul_mat_ms_c_body<k_up, nwarps, bn, acc_f16, glu, false>(a, a.x_up, a.s01_up, a.s02_up, a.s03_up);
+            mul_mat_ms_c_body<k_up, nwarps, bn, acc_f16, glu, ids>(a, a.x_up, a.s01_up, a.s02_up, a.s03_up);
         } else {
-            mul_mat_ms_c_body<k,    nwarps, bn, acc_f16, glu, false>(a, a.x,    a.s01,    a.s02,    a.s03);
+            mul_mat_ms_c_body<k,    nwarps, bn, acc_f16, glu, ids>(a, a.x,    a.s01,    a.s02,    a.s03);
         }
     } else if constexpr (glu) {
         const bool up = threadIdx.y >= nwarps/2;
-        mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, false>(a, up ? a.x_up : a.x, up ? a.s01_up : a.s01, up ? a.s02_up : a.s02, up ? a.s03_up : a.s03);
+        mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, ids>(a, up ? a.x_up : a.x, up ? a.s01_up : a.s01, up ? a.s02_up : a.s02, up ? a.s03_up : a.s03);
     } else {
         mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, ids>(a, a.x, a.s01, a.s02, a.s03);
     }
@@ -1108,7 +1116,7 @@ static void ggml_cuda_mul_mat_ms_small(ggml_backend_cuda_context & ctx, const gg
     const size_t y_size    = (size_t) ne12*ne13*ne11*ne10*sizeof(half);
     const size_t y_alloc   = y_size + (size_t) ne12*ne13*ne11*sizeof(float);
     const bool   use_cache = cache_ok && ctx.stream_context().concurrent_events.empty();
-    const bool   cached    = use_cache && ctx.mmms_y_src == src1 && !ctx.mmms_y_ids && ctx.mmms_y;
+    const bool   cached    = use_cache && ctx.mmms_y_src == src1 && !ctx.mmms_y_ids && !ctx.mmms_y_natural && ctx.mmms_y;
     ggml_cuda_pool_alloc<char> y_tmp(ctx.pool());
     char * yb;
     if (cached) {
@@ -1118,6 +1126,7 @@ static void ggml_cuda_mul_mat_ms_small(ggml_backend_cuda_context & ctx, const gg
         ctx.mmms_y     = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), y_alloc);
         ctx.mmms_y_src = src1;
         ctx.mmms_y_ids = false;
+        ctx.mmms_y_natural = false;
         yb = ctx.mmms_y->get();
     } else {
         yb = y_tmp.alloc(y_alloc);
@@ -1206,6 +1215,188 @@ static void mul_mat_ms_c_launch(ggml_backend_cuda_context & ctx, mmms_args a, co
     mul_mat_ms_c_fixup<nwarps, bn><<<a.ntiles, block, 0, stream>>>(a);
 }
 
+// MUL_MAT_ID with a short K (the expert down projection): the y columns of the expert tile stay in smem for the whole block,
+// which then runs nrt row tiles of 16*nwarps rows one after the other. No barrier in the main loop: each warp streams the
+// code words of its rows two chunks ahead, also across row tiles. Same fragments and order of the mma of each sum as
+// mul_mat_ms_c<k, k, nwarps, bn, false, false, true> (the same results, bit for bit). f32 sums.
+#define MMMS_YS_MAX_K 1024 // longest K whose y tile (bn columns) stays in smem
+
+template <int bn>
+static constexpr size_t mmms_ys_nbytes_shared(const int ne00) {
+    return (size_t) bn*(ne00 + 8)*sizeof(half) + 2*bn*sizeof(int);
+}
+
+template <int k, int nwarps, int bn, int nrt>
+static __global__ void __launch_bounds__(nwarps*WARP_SIZE, 2)
+mul_mat_ms_c_id_ys(const mmms_args a) {
+#if defined(TURING_MMA_AVAILABLE)
+    using bl = mmms_block<k>;
+    constexpr int bm   = 16*nwarps;
+    constexpr int nthr = nwarps*WARP_SIZE;
+    constexpr int ntn  = bn/8;
+    constexpr int cpb  = QK_MS/MMMS_BK;
+    static_assert(ntn % 2 == 0, "bad tile");
+
+    extern __shared__ half2 ys_tile[];
+    const int    srow = a.ne00 + 8; // halves per y column in smem
+    const unsigned int ty0 = (unsigned int) __cvta_generic_to_shared(ys_tile);
+    int * ids_ycol = (int *) ((char *) ys_tile + (size_t) bn*srow*sizeof(half));
+    int * ids_pair = ids_ycol + bn;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp*WARP_SIZE + lane;
+    const int g    = lane / 4;
+    const int t    = lane % 4;
+
+    const int nrg = (a.ntiles_m + nrt - 1)/nrt; // row groups
+    const int tn  = blockIdx.x / nrg;
+    const int rg  = blockIdx.x % nrg;
+    const int tm0 = rg*nrt;
+    const int tm1 = min(a.ntiles_m, tm0 + nrt);
+
+    const ggml_cuda_mm_id_tile_spec ts = a.tile_spec[tn];
+    if (ts.col_low == ts.col_high) {
+        return;
+    }
+    const int ncols     = ts.col_high - ts.col_low;
+    const int ncols_act = (ncols + 15)/16*16;
+    for (int j = tid; j < bn; j += nthr) {
+        const int pair = a.ids_dst[ts.col_low + min(j, ncols - 1)];
+        const int iex  = pair % a.n_used;
+        ids_ycol[j] = (pair / a.n_used)*a.ne11_src + iex % a.ne11_src;
+        ids_pair[j] = pair;
+    }
+    __syncthreads();
+
+    // the y columns of the tile, all of K
+    {
+        const int npc = a.ne00/8; // 16 byte pieces per column
+        for (int p = tid; p < ncols_act*npc; p += nthr) {
+            const int col  = p / npc;
+            const int part = p % npc;
+            const half2 * yc = a.y + (int64_t) ids_ycol[col]*(a.ne00/2);
+            mmms_copy_16<true>(ty0 + (col*srow + 8*part)*sizeof(half), yc + 4*part);
+        }
+        mmms_cp_async_commit();
+    }
+
+    const char * x0 = a.x + (int64_t) ts.expert*a.s02;
+    const int nchunks = a.ne00/MMMS_BK;
+    const int nit     = (tm1 - tm0)*nchunks; // (row tile, chunk) iterations of the block
+
+    // the words of iteration i (row tile tm0 + i/nchunks, chunk i % nchunks) of the rows of this thread
+    auto row_ptrs = [&](const int i, const char * & xa, const char * & xb) {
+        const int row0 = (tm0 + i/nchunks)*bm + 16*warp;
+        xa = x0 + min(row0 + g + 0, a.ne01 - 1)*a.s01;
+        xb = x0 + min(row0 + g + 8, a.ne01 - 1)*a.s01;
+    };
+    uint32_t wa[bl::nwl];
+    uint32_t wb[bl::nwl];
+    uint32_t wa2[bl::nwl];
+    uint32_t wb2[bl::nwl];
+    half2 da, db, da2, db2;
+    auto load_words = [&](const int i, uint32_t (&wa_)[bl::nwl], uint32_t (&wb_)[bl::nwl], half2 & da_, half2 & db_) {
+        const char * xa;
+        const char * xb;
+        row_ptrs(i, xa, xb);
+        const int kc = i % nchunks;
+        const int ib = kc / cpb;
+        const int c  = kc % cpb;
+        mmms_load_words<k>(xa, ib, c, t, wa_);
+        mmms_load_words<k>(xb, ib, c, t, wb_);
+        da_ = mmms_load_d(xa, ib, bl::bs);
+        db_ = mmms_load_d(xb, ib, bl::bs);
+    };
+    load_words(0, wa, wb, da, db);
+    load_words(min(1, nit - 1), wa2, wb2, da2, db2);
+
+    mmms_cp_async_wait<0>();
+    __syncthreads();
+
+    float acc[ntn][4];
+#pragma unroll
+    for (int j = 0; j < ntn; ++j) {
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    }
+
+    for (int i = 0; i < nit; ++i) {
+        const int kc = i % nchunks;
+
+        uint32_t wna[bl::nwn];
+        uint32_t wnb[bl::nwn];
+        mmms_prep<k>(wa, kc % cpb, t, wna);
+        mmms_prep<k>(wb, kc % cpb, t, wnb);
+        const half2 dca = da;
+        const half2 dcb = db;
+#pragma unroll
+        for (int q = 0; q < bl::nwl; ++q) {
+            wa[q] = wa2[q];
+            wb[q] = wb2[q];
+        }
+        da = da2;
+        db = db2;
+        load_words(min(i + 2, nit - 1), wa2, wb2, da2, db2);
+
+        const unsigned int ty = ty0 + kc*MMMS_BK*sizeof(half);
+
+        static_for<0, MMMS_BK/16>([&](auto s_) {
+            constexpr int s = decltype(s_)::value;
+            uint32_t a0, a1, a2, a3;
+            mmms_decode_step<k, s>(wna, dca, a0, a2);
+            mmms_decode_step<k, s>(wnb, dcb, a1, a3);
+#pragma unroll
+            for (int j = 0; j < ntn; j += 2) {
+                if (8*j >= ncols_act) {
+                    break;
+                }
+                const int mi = lane / 8;
+                const int n  = 8*(j + mi/2) + lane % 8;
+                const unsigned int addr = ty + (n*srow + 16*s + 8*(mi % 2))*sizeof(half);
+                uint32_t b[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                    : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(addr));
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj) {
+                    mmms_mma_f32(acc[j + jj], a0, a1, a2, a3, b[2*jj + 0], b[2*jj + 1]);
+                }
+            }
+        });
+
+        if (kc == nchunks - 1) {
+            // row tile done: write its dst values, start the next sums
+            const int tm = tm0 + i/nchunks;
+#pragma unroll
+            for (int j = 0; j < ntn; ++j) {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int m = tm*bm + mmms_out_row(warp, lane, l);
+                    const int n = mmms_out_col(lane, j, l);
+                    if (m < a.ne01 && n < ncols) {
+                        const int pair = ids_pair[n];
+                        a.dst[(int64_t) (pair / a.n_used)*a.s2 + (pair % a.n_used)*a.s1 + m] = acc[j][l]*a.inv_scale[ids_ycol[n]];
+                    }
+                    acc[j][l] = 0.0f;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // defined(TURING_MMA_AVAILABLE)
+}
+
+template <int k, int nwarps, int bn, int nrt>
+static void mul_mat_ms_c_id_ys_launch(ggml_backend_cuda_context & ctx, mmms_args a) {
+    const size_t nbytes_shared = mmms_ys_nbytes_shared<bn>(a.ne00);
+    auto kernel = mul_mat_ms_c_id_ys<k, nwarps, bn, nrt>;
+    const int id = ggml_cuda_get_device();
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, ggml_cuda_info().devices[id].smpbo);
+    const int nrg = (a.ntiles_m + nrt - 1)/nrt;
+    kernel<<<a.ntiles_n*nrg, dim3(WARP_SIZE, nwarps, 1), nbytes_shared, ctx.stream()>>>(a);
+}
+
 // gate/up fusion: the 128 column tile, nwarps/2 warps on the gate rows and as many on the same rows of the up weights
 #define MMMS_GLU_BN 128
 
@@ -1291,6 +1482,21 @@ static bool mmms_use_f16_sums(const int id) {
     return choice[id] == 1;
 }
 
+// the f16 y kept for src1 by an earlier op of this graph evaluation: the same tensor in the layout of this path, or the natural
+// layout written by the input rotation (row r of the rotated tensor is column r) read through a contiguous view of the whole tensor
+static bool mmms_y_hit(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const bool ids_layout, const int64_t ne11_pad) {
+    if (!ctx.mmms_y || ctx.mmms_y_src == nullptr) {
+        return false;
+    }
+    if (ctx.mmms_y_natural) {
+        const ggml_tensor * t = ctx.mmms_y_src;
+        const bool same = src1 == t || (src1->view_src == t && src1->view_offs == 0 && ggml_is_contiguous(src1) &&
+            ggml_nelements(src1) == ggml_nelements(t));
+        return same && src1->ne[0] == t->ne[0] && (ids_layout || ne11_pad == src1->ne[1]);
+    }
+    return ctx.mmms_y_src == src1 && ctx.mmms_y_ids == ids_layout;
+}
+
 // src1 as the f16 y of the tensor core kernel: column (i13*ne12 + i12)*ne11_pad + i11, zero columns from ne11 to ne11_pad
 static void mmms_convert_y_cuda(const ggml_tensor * src1, half2 * y, float * inv_scale, const int64_t ne11_pad, cudaStream_t stream) {
     GGML_TENSOR_LOCALS(int64_t, ne1, src1, ne);
@@ -1366,7 +1572,7 @@ static void ggml_cuda_mul_mat_ms_impl(ggml_backend_cuda_context & ctx, const ggm
     const size_t y_size    = (size_t) ne12*ne13*ne11_pad*ne10*sizeof(half);
     const size_t y_alloc   = y_size + (size_t) ne12*ne13*ne11_pad*sizeof(float);
     const bool   use_cache = cache_ok && ctx.stream_context().concurrent_events.empty();
-    const bool   cached    = use_cache && ctx.mmms_y_src == src1 && !ctx.mmms_y_ids && ctx.mmms_y;
+    const bool   cached    = use_cache && mmms_y_hit(ctx, src1, false, ne11_pad);
     ggml_cuda_pool_alloc<char> y_tmp(ctx.pool());
     char * yb;
     if (cached) {
@@ -1376,6 +1582,7 @@ static void ggml_cuda_mul_mat_ms_impl(ggml_backend_cuda_context & ctx, const ggm
         ctx.mmms_y     = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), y_alloc);
         ctx.mmms_y_src = src1;
         ctx.mmms_y_ids = false;
+        ctx.mmms_y_natural = false;
         yb = ctx.mmms_y->get();
     } else {
         yb = y_tmp.alloc(y_alloc);
@@ -1430,6 +1637,39 @@ void ggml_cuda_mul_mat_ms(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     ggml_cuda_mul_mat_ms_impl(ctx, src0, nullptr, src1, dst, cache_ok, -1, 0.0f);
 }
 
+// whether the f16 y of the MS prompt matmuls, natural layout, is the next one they keep (see mmms_y_hit): the first MS prompt
+// matmul after node i_mm (or input rotation, which drops the kept y) reads mm, the rotation output, in the natural layout
+bool ggml_cuda_mmms_y_wanted(const ggml_cgraph * cgraph, const int i_mm, const ggml_tensor * mm, const int cc) {
+    if (ggml_nrows(mm) <= MMVQ_MAX_BATCH_SIZE || mm->ne[0] % QK_MS != 0 || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+    for (int i = i_mm + 1; i < cgraph->n_nodes && i <= i_mm + 24; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT &&
+                ggml_get_op_params_i32(cgraph->nodes[i + 2], 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+            return false; // another rotation
+        }
+        if ((n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_type_is_ms_c(n->src[0]->type)) {
+            continue;
+        }
+        const ggml_tensor * s1 = n->src[1];
+        const bool reads_mm = s1 == mm || (s1->view_src == mm && s1->view_offs == 0 && ggml_is_contiguous(s1) &&
+            ggml_nelements(s1) == ggml_nelements(mm));
+        if (n->op == GGML_OP_MUL_MAT) {
+            if (!ggml_cuda_should_use_mmms(n->src[0]->type, cc, s1->ne[1]) || s1->ne[1] <= MMMS_SMALL_MAX_COLS) {
+                continue; // mat-vec, or the small batch kernel: no kept y
+            }
+            const int64_t bn = s1->ne[1] <= 16 ? 16 : s1->ne[1] <= 32 ? 32 : s1->ne[1] <= 64 ? 64 : 128;
+            return reads_mm && s1->ne[0] == mm->ne[0] && s1->ne[1] % bn == 0;
+        }
+        if (n->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+            continue; // MUL_MAT_ID on MMVQ
+        }
+        return reads_mm && s1->ne[0] == mm->ne[0];
+    }
+    return false;
+}
+
 bool ggml_cuda_should_use_mmms_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     if (!ggml_cuda_should_use_mmms(src0->type, cc, MMVQ_MAX_BATCH_SIZE + 1)) {
         return false;
@@ -1450,7 +1690,7 @@ static void mul_mat_ms_c_id_switch(ggml_backend_cuda_context & ctx, const int nw
         else         { mul_mat_ms_c_launch<k, nw_, bn_, false, false, k, true>(ctx, a, /*stream_k =*/ false); } \
         return;                                                                                             \
     }
-    MMMS_ID_CASE(8, 128) MMMS_ID_CASE(8, 64) MMMS_ID_CASE(4, 64) MMMS_ID_CASE(8, 32) MMMS_ID_CASE(4, 32) MMMS_ID_CASE(4, 16)
+    MMMS_ID_CASE(8, 128) MMMS_ID_CASE(8, 64) MMMS_ID_CASE(8, 32) MMMS_ID_CASE(4, 32) MMMS_ID_CASE(4, 16)
 #undef MMMS_ID_CASE
     GGML_ABORT("fatal error");
 }
@@ -1458,25 +1698,42 @@ static void mul_mat_ms_c_id_switch(ggml_backend_cuda_context & ctx, const int nw
 // Sorts the (token, slot) pairs of a MUL_MAT_ID by expert (by token within an expert) into ids_dst and writes the column tiles
 // of each expert group: the pairs of an expert in tiles of up to bn columns from its first pair (its weights are read once
 // per bn pairs, not once per tile seam it crosses), the experts in their order in the group, then empty tiles up to ntj[g].
-// One warp per expert, every block counts all pairs. The results do not depend on the tiling (each column is its own sum).
+// With a second expert map (gate and up fused, each with its own groups) the groups are the pairs (gate group, up group):
+// group ga*n_groups_b + gb, its experts in their gate order, tile.expert = the index in the gate group, tile.padding = the index
+// in the up group. One warp per expert, every block counts all pairs. The results do not depend on the tiling (each column is
+// its own sum).
 #define MMMS_SORT_NT    1024
 #define MMMS_SORT_CHUNK 4096 // expert ids of the pairs per smem stage of the scan
+#define MMMS_SORT_MAX_GROUPS (GGML_MUL_MAT_ID_MAX_GROUPS*GGML_MUL_MAT_ID_MAX_GROUPS)
 
 struct mmms_sort_args {
-    ggml_cuda_mm_id_tile_spec * tile_spec[GGML_MUL_MAT_ID_MAX_GROUPS]; // nullptr: the group is not computed here
-    int ntj[GGML_MUL_MAT_ID_MAX_GROUPS];
-    int n_exp[GGML_MUL_MAT_ID_MAX_GROUPS];
-    int n_groups;
+    ggml_cuda_mm_id_tile_spec * tile_spec[MMMS_SORT_MAX_GROUPS]; // nullptr: the group is not computed here
+    int ntj[MMMS_SORT_MAX_GROUPS];
+    int n_exp[MMMS_SORT_MAX_GROUPS]; // experts of the (gate) group
+    int n_groups;   // n_groups_a*n_groups_b
+    int n_groups_b; // 1 without a second map
 };
 
+// (group, index in the group, index in the up group) of expert e; group -1: not computed
+static __device__ __forceinline__ void mmms_sort_group(const int32_t * __restrict__ map_a, const int32_t * __restrict__ map_b,
+        const int n_groups_b, const int n_groups, const int e, int & g, int & la, int & lb) {
+    const int ma = map_a ? map_a[e] : e;
+    const int mb = map_b ? map_b[e] : (map_a ? 0 : e);
+    g  = ma < 0 || mb < 0 ? -1 : (ma >> 16)*n_groups_b + (map_b ? (mb >> 16) : 0);
+    g  = g >= n_groups ? -1 : g;
+    la = ma & 0xFFFF;
+    lb = map_b ? (mb & 0xFFFF) : la;
+}
+
 static __global__ void __launch_bounds__(MMMS_SORT_NT)
-mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ expert_map, int32_t * __restrict__ ids_dst,
-        const mmms_sort_args sa, const int n_tokens, const int n_used, const int si1, const int n_expert, const int bn) {
+mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ map_a, const int32_t * __restrict__ map_b,
+        int32_t * __restrict__ ids_dst, const mmms_sort_args sa, const int n_tokens, const int n_used, const int si1, const int n_expert,
+        const int bn) {
     extern __shared__ int sort_sm[];
     int * hist  = sort_sm;                       // pairs per expert
     int * off   = hist  + n_expert;              // first sorted pair of the expert
     int * tbase = off   + n_expert;              // first tile of the expert in its group
-    int * inv   = tbase + n_expert;              // [group][index in the group] -> expert
+    int * inv   = tbase + n_expert;              // [group][index in the (gate) group] -> expert
     int * chunk = inv   + sa.n_groups*n_expert;  // the expert ids of MMMS_SORT_CHUNK pairs
 
     const int tid     = threadIdx.x;
@@ -1498,14 +1755,16 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ exp
         }
     }
     for (int e = tid; e < n_expert; e += MMMS_SORT_NT) {
-        const int m = expert_map ? expert_map[e] : e;
-        if (m >= 0 && (m >> 16) < sa.n_groups && (m & 0xFFFF) < n_expert) {
-            inv[(m >> 16)*n_expert + (m & 0xFFFF)] = e;
+        int g, la, lb;
+        mmms_sort_group(map_a, map_b, sa.n_groups_b, sa.n_groups, e, g, la, lb);
+        if (g >= 0 && la < n_expert) {
+            inv[g*n_expert + la] = e;
         }
     }
     __syncthreads();
 
-    // warp 0: the first pair of each expert; warp 1 + g: the first tile of each expert of group g, the empty tiles after the last
+    // warp 0: the first pair of each expert; warp 1 + (g % 31): the first tile of each expert of group g, the empty tiles after
+    // the last
     if (warp == 0) {
         int carry = 0;
         for (int e0 = 0; e0 < n_expert; e0 += WARP_SIZE) {
@@ -1522,26 +1781,30 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ exp
             }
             carry += __shfl_sync(0xFFFFFFFF, x, WARP_SIZE - 1);
         }
-    } else if (warp <= sa.n_groups && sa.tile_spec[warp - 1] != nullptr) {
-        const int g = warp - 1;
-        int carry = 0;
-        for (int l0 = 0; l0 < sa.n_exp[g]; l0 += WARP_SIZE) {
-            const int l = l0 + lane;
-            const int e = l < sa.n_exp[g] && l < n_expert ? inv[g*n_expert + l] : -1;
-            const int v = e >= 0 ? (hist[e] + bn - 1)/bn : 0;
-            int x = v;
+    } else {
+        for (int g = warp - 1; g < sa.n_groups; g += MMMS_SORT_NT/WARP_SIZE - 1) {
+            if (sa.tile_spec[g] == nullptr) {
+                continue;
+            }
+            int carry = 0;
+            for (int l0 = 0; l0 < sa.n_exp[g]; l0 += WARP_SIZE) {
+                const int l = l0 + lane;
+                const int e = l < sa.n_exp[g] && l < n_expert ? inv[g*n_expert + l] : -1;
+                const int v = e >= 0 ? (hist[e] + bn - 1)/bn : 0;
+                int x = v;
 #pragma unroll
-            for (int o = 1; o < WARP_SIZE; o *= 2) {
-                const int y = __shfl_up_sync(0xFFFFFFFF, x, o);
-                x += lane >= o ? y : 0;
+                for (int o = 1; o < WARP_SIZE; o *= 2) {
+                    const int y = __shfl_up_sync(0xFFFFFFFF, x, o);
+                    x += lane >= o ? y : 0;
+                }
+                if (e >= 0) {
+                    tbase[e] = carry + x - v;
+                }
+                carry += __shfl_sync(0xFFFFFFFF, x, WARP_SIZE - 1);
             }
-            if (e >= 0) {
-                tbase[e] = carry + x - v;
+            for (int j = carry + blockIdx.x*WARP_SIZE + lane; j < sa.ntj[g]; j += gridDim.x*WARP_SIZE) {
+                sa.tile_spec[g][j] = {0, 0, 0, 0};
             }
-            carry += __shfl_sync(0xFFFFFFFF, x, WARP_SIZE - 1);
-        }
-        for (int j = carry + blockIdx.x*WARP_SIZE + lane; j < sa.ntj[g]; j += gridDim.x*WARP_SIZE) {
-            sa.tile_spec[g][j] = {0, 0, 0, 0};
         }
     }
     __syncthreads();
@@ -1552,13 +1815,13 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ exp
     const int  cnt   = has_e ? hist[e] : 0;
     const int  o     = has_e ? off[e]  : 0;
     if (has_e) {
-        const int m = expert_map ? expert_map[e] : e;
-        const int g = m >> 16;
-        if (m >= 0 && g < sa.n_groups && sa.tile_spec[g] != nullptr) {
+        int g, la, lb;
+        mmms_sort_group(map_a, map_b, sa.n_groups_b, sa.n_groups, e, g, la, lb);
+        if (g >= 0 && sa.tile_spec[g] != nullptr) {
             const int nt = (cnt + bn - 1)/bn;
             const int tb = tbase[e];
             for (int t = lane; t < nt; t += WARP_SIZE) {
-                sa.tile_spec[g][tb + t] = {m & 0xFFFF, o + t*bn, min(o + (t + 1)*bn, o + cnt), 0};
+                sa.tile_spec[g][tb + t] = {la, o + t*bn, min(o + (t + 1)*bn, o + cnt), lb};
             }
         }
     }
@@ -1584,21 +1847,70 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ exp
     }
 }
 
+// gate/up fusion of MUL_MAT_ID (f32 sums): 8 warps (4 on 64 gate rows, 4 on the same up rows), 32 or 64 column tiles
+#define MMMS_ID_GLU_NW 8
+
+template <int k, int k_up>
+static void mul_mat_ms_c_id_glu(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const mmms_args & a) {
+    GGML_ASSERT(nwarps == MMMS_ID_GLU_NW && (bn == 32 || bn == 64));
+    if (bn == 32) {
+        mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 32, false, true, k_up, true>(ctx, a, /*stream_k =*/ false);
+    } else {
+        mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 64, false, true, k_up, true>(ctx, a, /*stream_k =*/ false);
+    }
+}
+
+template <int k>
+static void mul_mat_ms_c_id_glu_switch(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const int k_up, const mmms_args & a) {
+#define MMMS_ID_GLU_CASE(ku_) \
+    if constexpr (ku_ >= k - MMMS_GLU_MAX_DK && ku_ <= k + MMMS_GLU_MAX_DK) { \
+        if (k_up == ku_) { \
+            mul_mat_ms_c_id_glu<k, ku_>(ctx, nwarps, bn, a); \
+            return; \
+        } \
+    }
+    MMMS_ID_GLU_CASE(1) MMMS_ID_GLU_CASE(2) MMMS_ID_GLU_CASE(3) MMMS_ID_GLU_CASE(4) MMMS_ID_GLU_CASE(5) MMMS_ID_GLU_CASE(6)
+#undef MMMS_ID_GLU_CASE
+    GGML_ABORT("fatal error");
+}
+
+// the column tile width of the MUL_MAT_ID kernel for n_pairs over n_expert experts (GGML_CUDA_MMMS_ID_BN overrides). With f32 sums
+// (8 warps) twice the mean pairs per expert: the tiles start at an expert's first pair, the busy experts fit in one tile, and
+// the n tiles past the last pair are skipped (GB10, Qwen3.6-35B-A3B prompt of 512: 32 columns 2400 tok/s, 64: 2340, 16: 2130).
+static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const bool acc_f16) {
+    static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
+    if (bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128) {
+        return bn_env;
+    }
+    const int64_t mean = (n_pairs + n_expert - 1)/n_expert;
+    if (!acc_f16) {
+        return mean <= 16 ? 32 : mean <= 32 ? 64 : 128;
+    }
+    return mean <= 16 ? 16 : mean <= 32 ? 32 : mean <= 64 ? 64 : 128;
+}
+
 // MUL_MAT_ID over the groups in group_mask (the groups of a node read the same y and the same sorted pairs): one sort, then one
-// launch per group
-void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const unsigned int group_mask) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const ggml_tensor * ids  = dst->src[2];
-    const ggml_tensor * map  = ggml_mul_mat_id_map(dst);
-    const int n_groups = ggml_mul_mat_id_n_groups(dst);
+// launch per group. With node_up: node is the gate, node_up the up MUL_MAT_ID of the same src1 and ids, out = glu(gate, up),
+// one launch per (gate group, up group).
+static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * node_up,
+        ggml_tensor * out, const unsigned int group_mask, const int glu_op, const float glu_limit) {
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    const ggml_tensor * ids  = node->src[2];
+    const ggml_tensor * dst  = node;
+    const ggml_tensor * map    = ggml_mul_mat_id_map(node);
+    const ggml_tensor * map_up = node_up ? ggml_mul_mat_id_map(node_up) : nullptr;
+    const int n_groups_a = ggml_mul_mat_id_n_groups(node);
+    const int n_groups_b = node_up ? ggml_mul_mat_id_n_groups(node_up) : 1;
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
-    GGML_ASSERT(nb10 == sizeof(float) && nb0 == sizeof(float) && ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && out->type == GGML_TYPE_F32);
+    GGML_ASSERT(nb10 == sizeof(float) && out->nb[0] == sizeof(float) && ids->nb[0] == sizeof(int32_t));
     GGML_ASSERT(ne00 % QK_MS == 0 && ne00 == ne10);
     GGML_ASSERT(ne03 == 1 && ne13 == 1);
+    GGML_ASSERT(node_up == nullptr || (node_up->src[1] == src1 && node_up->src[2] == ids && ggml_are_same_shape(node_up, node) &&
+        ggml_mul_mat_id_n_expert(node_up) == ggml_mul_mat_id_n_expert(node)));
 
     cudaStream_t stream = ctx.stream();
 
@@ -1606,15 +1918,14 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const int n_pairs = ne12*n_used;
     GGML_ASSERT(ne1 == n_used && ne2 == ne12 && (ne11 == 1 || ne11 == n_used));
 
-    // column tile: the mean number of (token, slot) pairs per expert, rounded up to a tile width; GGML_CUDA_MMMS_ID_BN overrides
-    static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
     const int64_t n_expert = map ? map->ne[0] : ne02;
-    const int64_t mean   = (n_pairs + n_expert - 1)/n_expert;
-    const int     bn     = bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128 ? bn_env :
-                           mean <= 16 ? 16 : mean <= 32 ? 32 : mean <= 64 ? 64 : 128;
+    const bool    acc_f16  = mmms_use_f16_sums(ggml_cuda_get_device());
+    const int     bn0      = mmms_id_bn(n_pairs, n_expert, acc_f16);
+    const int     bn       = node_up ? std::min(std::max(bn0, 32), 64) : bn0;
     static const int nw_env = getenv("GGML_CUDA_MMMS_ID_NW") ? atoi(getenv("GGML_CUDA_MMMS_ID_NW")) : 0;
-    const int     nwarps = (nw_env == 4 || nw_env == 8) && (bn == 32 || bn == 64) ? nw_env : bn <= 32 ? 4 : 8;
-    const bool    acc_f16 = mmms_use_f16_sums(ggml_cuda_get_device());
+    const int     nwarps   = node_up ? MMMS_ID_GLU_NW : (nw_env == 4 || nw_env == 8) && (bn == 32 || bn == 64) ? nw_env :
+                             !acc_f16 && bn >= 32 ? 8 : bn <= 32 ? 4 : 8;
+    GGML_ASSERT(node_up == nullptr || !acc_f16);
 
     // y: the src1 columns in their own order (a pair reads the column of its token and slot), kept for the next MUL_MAT_ID of
     // this graph evaluation that reads src1 (gate and up); allocated before the index buffers, which are freed first
@@ -1622,7 +1933,7 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const size_t  y_size    = (size_t) ncols_y*ne10*sizeof(half);
     const size_t  y_alloc   = y_size + (size_t) ncols_y*sizeof(float);
     const bool    use_cache = ctx.stream_context().concurrent_events.empty();
-    const bool    cached    = use_cache && ctx.mmms_y_src == src1 && ctx.mmms_y_ids && ctx.mmms_y;
+    const bool    cached    = use_cache && mmms_y_hit(ctx, src1, true, 0);
     ggml_cuda_pool_alloc<char> y_tmp(ctx.pool());
     char * yb;
     if (cached) {
@@ -1632,6 +1943,7 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         ctx.mmms_y     = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), y_alloc);
         ctx.mmms_y_src = src1;
         ctx.mmms_y_ids = true;
+        ctx.mmms_y_natural = false;
         yb = ctx.mmms_y->get();
     } else {
         yb = y_tmp.alloc(y_alloc);
@@ -1644,62 +1956,161 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
     // the sorted pairs and the column tiles of each group
     mmms_sort_args sa = {};
-    sa.n_groups = n_groups;
+    sa.n_groups   = n_groups_a*n_groups_b;
+    sa.n_groups_b = n_groups_b;
     int ntj_total = 0;
-    for (int g = 0; g < n_groups; ++g) {
-        const ggml_tensor * s0 = ggml_mul_mat_id_group(dst, g);
-        sa.n_exp[g] = (int) s0->ne[2];
-        sa.ntj[g]   = (group_mask >> g) & 1 ? (n_pairs + bn - 1)/bn + (int) s0->ne[2] : 0;
-        ntj_total  += sa.ntj[g];
+    for (int ga = 0; ga < n_groups_a; ++ga) {
+        for (int gb = 0; gb < n_groups_b; ++gb) {
+            const int g = ga*n_groups_b + gb;
+            const int64_t na = ggml_mul_mat_id_group(node, ga)->ne[2];
+            const int64_t nb = node_up ? ggml_mul_mat_id_group(node_up, gb)->ne[2] : na;
+            sa.n_exp[g] = (int) na;
+            sa.ntj[g]   = (group_mask >> ga) & 1 ? (n_pairs + bn - 1)/bn + (int) std::min(na, nb) : 0;
+            ntj_total  += sa.ntj[g];
+        }
     }
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_pairs);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), std::max(ntj_total, 1));
     {
         int off = 0;
-        for (int g = 0; g < n_groups; ++g) {
+        for (int g = 0; g < sa.n_groups; ++g) {
             sa.tile_spec[g] = sa.ntj[g] > 0 ? tile_spec.get() + off : nullptr;
             off += sa.ntj[g];
         }
-        const size_t nbytes = ((size_t) (3 + n_groups)*n_expert + MMMS_SORT_CHUNK)*sizeof(int);
+        const size_t nbytes = ((size_t) (3 + sa.n_groups)*n_expert + MMMS_SORT_CHUNK)*sizeof(int);
         const size_t smpbo  = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
         GGML_ASSERT(nbytes <= smpbo);
         CUDA_SET_SHARED_MEMORY_LIMIT(mmms_ids_sort, smpbo);
         const int nblocks = (int) ((n_expert + MMMS_SORT_NT/WARP_SIZE - 1)/(MMMS_SORT_NT/WARP_SIZE));
         mmms_ids_sort<<<nblocks, MMMS_SORT_NT, nbytes, stream>>>((const int32_t *) ids->data,
-            map ? (const int32_t *) map->data : nullptr, ids_dst.get(), sa, (int) ne12, n_used, (int) (ids->nb[1]/sizeof(int32_t)),
-            (int) n_expert, bn);
+            map ? (const int32_t *) map->data : nullptr, map_up ? (const int32_t *) map_up->data : nullptr, ids_dst.get(), sa,
+            (int) ne12, n_used, (int) (ids->nb[1]/sizeof(int32_t)), (int) n_expert, bn);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    for (int g = 0; g < n_groups; ++g) {
-        if (sa.tile_spec[g] == nullptr) {
-            continue;
-        }
-        const ggml_tensor * s0 = ggml_mul_mat_id_group(dst, g);
-        GGML_ASSERT(s0->nb[0] == ggml_type_size(s0->type) && s0->ne[0] == ne00 && s0->ne[1] == ne01);
+    static const bool no_ys = getenv("GGML_CUDA_MMMS_NO_YS") != nullptr;
+    for (int ga = 0; ga < n_groups_a; ++ga) {
+        for (int gb = 0; gb < n_groups_b; ++gb) {
+            const int g = ga*n_groups_b + gb;
+            if (sa.tile_spec[g] == nullptr) {
+                continue;
+            }
+            const ggml_tensor * s0 = ggml_mul_mat_id_group(node, ga);
+            const ggml_tensor * su = node_up ? ggml_mul_mat_id_group(node_up, gb) : nullptr;
+            GGML_ASSERT(s0->nb[0] == ggml_type_size(s0->type) && s0->ne[0] == ne00 && s0->ne[1] == ne01);
+            GGML_ASSERT(su == nullptr || (su->nb[0] == ggml_type_size(su->type) && su->ne[0] == ne00 && su->ne[1] == ne01));
 
-        mmms_args a = {};
-        a.x = (const char *) s0->data; a.y = y; a.inv_scale = inv_scale; a.dst = (float *) dst->data; a.part = nullptr;
-        a.ne00 = ne00; a.ne01 = ne01; a.s01 = s0->nb[1]; a.s02 = s0->nb[2]; a.s03 = s0->nb[3];
-        a.ne1 = ne1; a.ne11_pad = ne11; a.ne12 = 1; a.ne13 = 1; a.r2 = 1; a.r3 = 1;
-        a.s1 = nb1/sizeof(float); a.s2 = nb2/sizeof(float); a.s3 = nb3/sizeof(float);
-        a.tile_spec = sa.tile_spec[g]; a.ids_dst = ids_dst.get(); a.n_used = n_used; a.ne11_src = ne11;
-        a.ntiles_m = (ne01 + 16*nwarps - 1)/(16*nwarps);
-        a.ntiles_n = sa.ntj[g];
-        a.ntiles   = a.ntiles_m*sa.ntj[g];
+            mmms_args a = {};
+            a.x = (const char *) s0->data; a.y = y; a.inv_scale = inv_scale; a.dst = (float *) out->data; a.part = nullptr;
+            a.x_up = su ? (const char *) su->data : nullptr; a.glu_op = glu_op; a.glu_limit = glu_limit;
+            a.s01_up = su ? su->nb[1] : 0; a.s02_up = su ? su->nb[2] : 0; a.s03_up = su ? su->nb[3] : 0;
+            a.ne00 = ne00; a.ne01 = ne01; a.s01 = s0->nb[1]; a.s02 = s0->nb[2]; a.s03 = s0->nb[3];
+            a.ne1 = ne1; a.ne11_pad = ne11; a.ne12 = 1; a.ne13 = 1; a.r2 = 1; a.r3 = 1;
+            a.s1 = out->nb[1]/sizeof(float); a.s2 = out->nb[2]/sizeof(float); a.s3 = out->nb[3]/sizeof(float);
+            a.tile_spec = sa.tile_spec[g]; a.ids_dst = ids_dst.get(); a.n_used = n_used; a.ne11_src = ne11;
+            const int bm = su ? 8*nwarps : 16*nwarps;
+            a.ntiles_m = (ne01 + bm - 1)/bm;
+            a.ntiles_n = sa.ntj[g];
+            a.ntiles   = a.ntiles_m*sa.ntj[g];
 
-        switch (s0->type) {
-            case GGML_TYPE_MS_C1: mul_mat_ms_c_id_switch<1>(ctx, nwarps, bn, acc_f16, a); break;
-            case GGML_TYPE_MS_C2: mul_mat_ms_c_id_switch<2>(ctx, nwarps, bn, acc_f16, a); break;
-            case GGML_TYPE_MS_C3: mul_mat_ms_c_id_switch<3>(ctx, nwarps, bn, acc_f16, a); break;
-            case GGML_TYPE_MS_C4: mul_mat_ms_c_id_switch<4>(ctx, nwarps, bn, acc_f16, a); break;
-            case GGML_TYPE_MS_C5: mul_mat_ms_c_id_switch<5>(ctx, nwarps, bn, acc_f16, a); break;
-            case GGML_TYPE_MS_C6: mul_mat_ms_c_id_switch<6>(ctx, nwarps, bn, acc_f16, a); break;
-            default:
-                GGML_ABORT("fatal error");
+            if (su) {
+                const int k_up = mmms_type_bits(su->type);
+                switch (s0->type) {
+                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_glu_switch<1>(ctx, nwarps, bn, k_up, a); break;
+                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_glu_switch<2>(ctx, nwarps, bn, k_up, a); break;
+                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_glu_switch<3>(ctx, nwarps, bn, k_up, a); break;
+                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_glu_switch<4>(ctx, nwarps, bn, k_up, a); break;
+                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_glu_switch<5>(ctx, nwarps, bn, k_up, a); break;
+                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_glu_switch<6>(ctx, nwarps, bn, k_up, a); break;
+                    default:
+                        GGML_ABORT("fatal error");
+                }
+            } else if (!acc_f16 && ne00 <= MMMS_YS_MAX_K && bn == 32 && nwarps == 8 && !no_ys) {
+                // short K (expert down): y of the tile in smem for 4 row tiles per block
+                switch (s0->type) {
+                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_ys_launch<1, 8, 32, 4>(ctx, a); break;
+                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_ys_launch<2, 8, 32, 4>(ctx, a); break;
+                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_ys_launch<3, 8, 32, 4>(ctx, a); break;
+                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_ys_launch<4, 8, 32, 4>(ctx, a); break;
+                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_ys_launch<5, 8, 32, 4>(ctx, a); break;
+                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_ys_launch<6, 8, 32, 4>(ctx, a); break;
+                    default:
+                        GGML_ABORT("fatal error");
+                }
+            } else {
+                switch (s0->type) {
+                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_switch<1>(ctx, nwarps, bn, acc_f16, a); break;
+                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_switch<2>(ctx, nwarps, bn, acc_f16, a); break;
+                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_switch<3>(ctx, nwarps, bn, acc_f16, a); break;
+                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_switch<4>(ctx, nwarps, bn, acc_f16, a); break;
+                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_switch<5>(ctx, nwarps, bn, acc_f16, a); break;
+                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_switch<6>(ctx, nwarps, bn, acc_f16, a); break;
+                    default:
+                        GGML_ABORT("fatal error");
+                }
+            }
+            CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(cudaGetLastError());
     }
+}
+
+void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const unsigned int group_mask) {
+    ggml_cuda_mul_mat_ms_id_impl(ctx, dst, nullptr, dst, group_mask, -1, 0.0f);
+}
+
+// gate and up MUL_MAT_ID of MS_C expert groups (any grouping each) on the same src1 and ids, followed by SWIGLU/GEGLU, in one
+// kernel per (gate group, up group) that writes the glu; prompt batches on devices with f32 sums
+bool ggml_cuda_should_fuse_mul_mat_ms_id(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int cc) {
+    if (up->op != GGML_OP_MUL_MAT_ID || gate->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    static const bool disabled = getenv("GGML_CUDA_MMMS_NO_ID_GLU") != nullptr;
+    static const bool dbg = getenv("GGML_CUDA_MMMS_DEBUG") != nullptr;
+#define MMMS_FUSE_NO(r) do { if (dbg) { fprintf(stderr, "mmms id glu: no (%s): %s %s %s\n", r, gate->name, up->name, glu->name); } return false; } while (0)
+    if (disabled || mmms_use_f16_sums(ggml_cuda_get_device())) {
+        MMMS_FUSE_NO("disabled or f16 sums");
+    }
+    const ggml_tensor * src1 = up->src[1];
+    const ggml_tensor * ids  = up->src[2];
+    if (gate->src[1] != src1 || gate->src[2] != ids || !ggml_are_same_shape(up, gate) ||
+            ggml_mul_mat_id_n_expert(up) != ggml_mul_mat_id_n_expert(gate) || up->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+        MMMS_FUSE_NO("src1/ids/shape/batch");
+    }
+    if (!ggml_is_contiguous(glu) || glu->type != GGML_TYPE_F32 || ggml_get_op_params_i32(glu, 1) != 0 || !ggml_are_same_shape(glu, gate)) {
+        MMMS_FUSE_NO("glu layout");
+    }
+    const ggml_glu_op op = ggml_get_glu_op(glu);
+    if (op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_GEGLU) {
+        MMMS_FUSE_NO("glu op");
+    }
+    if (glu->src[0] != gate || glu->src[1] != up) {
+        MMMS_FUSE_NO("glu operands");
+    }
+    for (int ga = 0; ga < ggml_mul_mat_id_n_groups(gate); ++ga) {
+        const ggml_tensor * a = ggml_mul_mat_id_group(gate, ga);
+        if (!ggml_cuda_should_use_mmms_id(a, src1, ids, gate, cc)) {
+            MMMS_FUSE_NO("gate group");
+        }
+        for (int gb = 0; gb < ggml_mul_mat_id_n_groups(up); ++gb) {
+            const ggml_tensor * b = ggml_mul_mat_id_group(up, gb);
+            const int dk = mmms_type_bits(b->type) - mmms_type_bits(a->type);
+            if (!ggml_cuda_should_use_mmms_id(b, src1, ids, up, cc) || dk < -MMMS_GLU_MAX_DK || dk > MMMS_GLU_MAX_DK ||
+                    a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1]) {
+                MMMS_FUSE_NO("up group");
+            }
+        }
+    }
+    const int ngroups = ggml_mul_mat_id_n_groups(gate)*ggml_mul_mat_id_n_groups(up);
+    if (dbg) {
+        fprintf(stderr, "mmms id glu: groups check %d\n", ngroups);
+    }
+    return ngroups <= MMMS_SORT_MAX_GROUPS && ((size_t) (3 + ngroups)*ggml_mul_mat_id_n_expert(gate) + MMMS_SORT_CHUNK)*sizeof(int) <=
+        ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+}
+#undef MMMS_FUSE_NO
+
+void ggml_cuda_mul_mat_ms_id_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
+    ggml_cuda_mul_mat_ms_id_impl(ctx, gate, up, glu, ~0u, (int) ggml_get_glu_op(glu), ggml_get_op_params_f32(glu, 3));
 }
 
 bool ggml_cuda_should_fuse_mul_mat_ms(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int cc) {

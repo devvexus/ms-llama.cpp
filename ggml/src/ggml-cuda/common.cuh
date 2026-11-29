@@ -1547,9 +1547,11 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * mmms_y_src = nullptr;
     std::unique_ptr<ggml_cuda_pool_alloc<char>> mmms_y;
     bool mmms_y_ids = false; // the layout of the MUL_MAT_ID path (src1 columns not padded)
+    bool mmms_y_natural = false; // written by the input rotation: row r of mmms_y_src is column r (both layouts when not padded)
 
     void q8_1_cache_reset() {
         mmms_y_src = nullptr;
+        mmms_y_natural = false;
         mmms_y.reset();
         q8_1_cache_src = nullptr;
         q8_1_cache.reset();

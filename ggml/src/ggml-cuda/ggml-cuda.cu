@@ -2257,10 +2257,14 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         return false;
     }
 
-    // MS expert groups: only gate and up with the same groups, without biases or scales (they are per expert id)
+    // MS expert groups: only gate and up with the same groups, without biases or scales (they are per expert id); with groups of
+    // their own (per-expert widths), only the MS tensor core kernel fuses them (prompt batches)
     if (is_mul_mat_id && (ggml_mul_mat_id_map(ffn_up) || ggml_mul_mat_id_map(ffn_gate)) &&
             (has_bias || has_scale || !ggml_cuda_mul_mat_id_same_groups(ffn_up, ffn_gate))) {
-        return false;
+        // the graph may compute up before gate: the roles come from the GLU
+        const bool pair_ok = (glu->src[0] == ffn_gate && glu->src[1] == ffn_up) || (glu->src[0] == ffn_up && glu->src[1] == ffn_gate);
+        return !has_bias && !has_scale && pair_ok &&
+            ggml_cuda_should_fuse_mul_mat_ms_id(glu->src[1], glu->src[0], glu, ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
     }
 
     const ggml_op expected_bias_op = is_mul_mat ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -4781,14 +4785,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
-    // input rotation of a Hadamard-folded weight: MUL by a sign vector, then the hinted Hadamard MUL_MAT
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, {})) {
-        ggml_tensor * mm = cgraph->nodes[i + 2];
+    // input rotation of a Hadamard-folded weight: MUL by a sign vector, then the hinted Hadamard MUL_MAT; also with a CONT of a
+    // permuted view and a RESHAPE before them (the rotation reads the view)
+    const bool cont_rot = node->op == GGML_OP_CONT && i + 4 < cgraph->n_nodes &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 4 }) &&
+        cgraph->nodes[i + 1]->src[0] == node && cgraph->nodes[i + 3]->src[0] == cgraph->nodes[i + 2] &&
+        cgraph->nodes[i + 4]->src[1] == cgraph->nodes[i + 3] &&
+        (cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1] || cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i + 1]) &&
+        ggml_are_same_shape(cgraph->nodes[i + 2], cgraph->nodes[i + 1]) &&
+        ggml_cuda_should_fuse_cont_mul_fwht(node, cgraph->nodes[i + 2], cgraph->nodes[i + 4]) &&
+        getenv("GGML_CUDA_NO_CONT_ROT") == nullptr;
+    if (cont_rot || ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, {})) {
+        const int i_mul = cont_rot ? i + 2 : i;
+        ggml_tensor * mul_node = cgraph->nodes[i_mul];
+        ggml_tensor * mm = cgraph->nodes[i_mul + 2];
 
         // the result is the input of mat-vecs, so the kernel also writes the q8_1 data that MMVQ reads
         cuda_ctx->q8_1_cache_reset();
         block_q8_1 * q8_1 = nullptr;
-        if (ggml_nrows(node) <= MMVQ_MAX_BATCH_SIZE && node->ne[0] % MATRIX_ROW_PADDING == 0 &&
+        if (ggml_nrows(mul_node) <= MMVQ_MAX_BATCH_SIZE && mul_node->ne[0] % MATRIX_ROW_PADDING == 0 &&
             cuda_ctx->stream_context().concurrent_events.empty()) {
             // q8_1 blocks, then block_y16 for the MS_C mat-vecs
             cuda_ctx->q8_1_cache = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->pool(),
@@ -4796,9 +4811,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             q8_1 = (block_q8_1 *) cuda_ctx->q8_1_cache->get();
         }
 
-        if (ggml_cuda_op_mul_fwht(*cuda_ctx, node, mm, q8_1)) {
+        // prompt batches: the f16 y of the MS tensor core matmuls that read the result next (mmms.cu)
+        half *  y16  = nullptr;
+        float * y_is = nullptr;
+        static const bool no_rot_y = getenv("GGML_CUDA_MMMS_NO_ROT_Y") != nullptr;
+        if (q8_1 == nullptr && !no_rot_y && cuda_ctx->stream_context().concurrent_events.empty() &&
+                ggml_cuda_mmms_y_wanted(cgraph, i_mul + 2, mm, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            const size_t ncols  = ggml_nrows(mm);
+            const size_t y_size = ncols*mm->ne[0]*sizeof(half);
+            cuda_ctx->mmms_y         = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->pool(), y_size + ncols*sizeof(float));
+            cuda_ctx->mmms_y_src     = mm;
+            cuda_ctx->mmms_y_ids     = false;
+            cuda_ctx->mmms_y_natural = true;
+            y16  = (half *) cuda_ctx->mmms_y->get();
+            y_is = (float *) (cuda_ctx->mmms_y->get() + y_size);
+        }
+
+        if (ggml_cuda_op_mul_fwht(*cuda_ctx, mul_node, mm, q8_1, y16, y_is, cont_rot ? node : nullptr)) {
             cuda_ctx->q8_1_cache_src = q8_1 ? mm : nullptr;
-            return 2;
+            return cont_rot ? 4 : 2;
         }
         cuda_ctx->q8_1_cache_reset();
     }
@@ -5236,6 +5267,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
             if (ggml_cuda_should_fuse_mul_mat_ms(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
                 ggml_cuda_mul_mat_ms_glu(*cuda_ctx, up, gate, glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (ggml_cuda_should_fuse_mul_mat_ms_id(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                ggml_cuda_mul_mat_ms_id_glu(*cuda_ctx, up, gate, glu);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -5917,6 +5955,17 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             // Keep the input of the fused Hadamard rotation alive until its output, so that they cannot alias.
+            // With a CONT before it, the fused kernel reads the CONT source: keep that alive too.
+            if (cgraph->nodes[i]->op == GGML_OP_CONT && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+                    cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] && ggml_cuda_mul_fwht_matches(cgraph, i + 2)) {
+                add_alloc_deps(i, i + 4);
+                const ggml_tensor * cs = cgraph->nodes[i]->src[0];
+                if (cs->view_src) {
+                    params->add_alloc_dep(params->user_data, cs->view_src, cgraph->nodes[i + 4]);
+                }
+                i += 4;
+                continue;
+            }
             if (ggml_cuda_mul_fwht_matches(cgraph, i)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
@@ -5930,6 +5979,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 ggml_tensor * up   = glu->src[1];
                 const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
                 if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+                    add_alloc_deps(i, i + 2);
+                    i += 2;
+                    continue;
+                }
+                // the same for the MS expert gate/up/GLU kernel (expert groups of their own)
+                if (ok && ggml_cuda_should_fuse_mul_mat_ms_id(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
                     add_alloc_deps(i, i + 2);
                     i += 2;
                     continue;
