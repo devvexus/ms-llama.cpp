@@ -14728,6 +14728,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // qwen3.6-35b-a3b expert groups gate + up + SWIGLU at prompt batches (two maps, as in per-expert widths)
+    for (int bs : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id_groups({ GGML_TYPE_MS_C4, GGML_TYPE_MS_C5 }, 256, 8, true, 512, bs, 2048, 2));
+    }
+
+    // qwen3.6-35b-a3b dense projections at prompt batches, MS_C against BF16 (NVIDIA's NVFP4 keeps them BF16):
+    // q/qkv 8192 x 2048, gate 4096 x 2048, out 2048 x 4096
+    for (ggml_type type_a : {GGML_TYPE_MS_C4, GGML_TYPE_MS_C6, GGML_TYPE_BF16}) {
+        for (int bs : {512, 2048}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 8192, bs, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, bs, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));
+        }
+    }
+
     // qwen3.6-35b-a3b experts (256 experts, top 8, n_embd 2048, expert FFN 512): MS_C against the K-quants of a Q4_K_M
     for (int bs : {1, 2, 4, 8, 16, 32, 64, 128, 512}) {
         for (ggml_type type_a : {GGML_TYPE_MS_C3, GGML_TYPE_MS_C4, GGML_TYPE_MS_C5, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
