@@ -1397,6 +1397,381 @@ static void mul_mat_ms_c_id_ys_launch(ggml_backend_cuda_context & ctx, mmms_args
     kernel<<<a.ntiles_n*nrg, dim3(WARP_SIZE, nwarps, 1), nbytes_shared, ctx.stream()>>>(a);
 }
 
+// ---- FP8 (E4M3) tensor core path for dense MS prompt matmuls (opt-in: GGML_CUDA_MMMS_FP8=1, LOSSY) ----
+// The f16 operands of the exact path rounded to E4M3: the weights w = f16(v*d) times a power of two per row (c: the largest
+// |w| of the row at most 448), the columns of y times the power of two of mmms_convert_y and 4 (|y| < 256); f32 sums of
+// mma.m16n8k32.e4m3 (twice the f16 rate). Each E4M3 value carries 3 mantissa bits, so this path is NOT bit-identical; measure
+// its KLD. Needs sm_89+ (Ada, Hopper, Blackwell; mma.sync on all of them; tcgen05/wgmma would be the faster datacenter path).
+// k order of y8 within a group of MMMS_BK: k value p = 16*t + 8*s + 4*h + e at position 32*s + 16*h + 4*t + e, the slot of mma
+// step s (k32) in which the run of 16 states of the threads with lane % 4 == t meets it (A: a0/a1 h = 0, a2/a3 h = 1).
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE
+#define MMMS_FP8_AVAILABLE
+#endif
+
+#define MMMS_SROW8 (MMMS_BK + 16) // bytes per smem row of the y8 tile
+
+static __device__ __forceinline__ uint32_t mmms_e4m3x4(const uint32_t f0, const uint32_t f1) {
+#if defined(MMMS_FP8_AVAILABLE)
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(lo) : "r"(f0));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(hi) : "r"(f1));
+    return (uint32_t) lo | ((uint32_t) hi << 16);
+#else
+    GGML_UNUSED_VARS(f0, f1);
+    NO_DEVICE_CODE;
+    return 0;
+#endif
+}
+
+static __device__ __forceinline__ void mmms_mma_fp8(float (&d)[4],
+        const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3, const uint32_t b0, const uint32_t b1) {
+#if defined(MMMS_FP8_AVAILABLE)
+    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    GGML_UNUSED_VARS(d, a0, a1, a2, a3, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// y as E4M3 in the k order above, one block per column, the column scale of mmms_convert_y times 4; inv_scale = 1/that
+#define MMMS_CONVERT8_NT 256
+static __global__ void __launch_bounds__(MMMS_CONVERT8_NT)
+mmms_convert_y8(const float * __restrict__ x, uint4 * __restrict__ y, float * __restrict__ inv_scale,
+        const int ne10, const int ne11, const int ne11_pad, const int ne12, const int64_t s11, const int64_t s12, const int64_t s13) {
+#if defined(MMMS_FP8_AVAILABLE)
+    const int64_t col = blockIdx.x;
+    const int     i11 = col % ne11_pad;
+    const int     i12 = (col / ne11_pad) % ne12;
+    const int64_t i13 = (col / ne11_pad) / ne12;
+    const int     tid = threadIdx.x;
+
+    uint4 * yc = y + col*(ne10/16);
+    if (i11 >= ne11) {
+        for (int iq = tid; iq < ne10/16; iq += MMMS_CONVERT8_NT) {
+            yc[iq] = make_uint4(0, 0, 0, 0);
+        }
+        if (tid == 0) {
+            inv_scale[col] = 1.0f;
+        }
+        return;
+    }
+    const float * xc = x + i13*s13 + i12*s12 + i11*s11;
+
+    float amax = 0.0f;
+    for (int i = tid; i < ne10; i += MMMS_CONVERT8_NT) {
+        amax = fmaxf(amax, fabsf(xc[i]));
+    }
+    amax = warp_reduce_max(amax);
+    __shared__ float amax_warp[MMMS_CONVERT8_NT/WARP_SIZE];
+    if (tid % WARP_SIZE == 0) {
+        amax_warp[tid / WARP_SIZE] = amax;
+    }
+    __syncthreads();
+    amax = 0.0f;
+#pragma unroll
+    for (int w = 0; w < MMMS_CONVERT8_NT/WARP_SIZE; ++w) {
+        amax = fmaxf(amax, amax_warp[w]);
+    }
+    int e = 0;
+    if (amax > 0.0f && isfinite(amax)) {
+        frexpf(amax, &e);
+        e = min(max(8 - e, -100), 100); // largest magnitude in [128, 256)
+    } else {
+        e = 0;
+    }
+    const float scale = ldexpf(1.0f, e/2)*ldexpf(1.0f, e - e/2);
+    if (tid == 0) {
+        inv_scale[col] = 1.0f/scale;
+    }
+
+    // 16 byte piece iq: group G = iq/4, q = iq%4 = 2*s + h: k values 64*G + 16*t + 8*s + 4*h + e, t, e = 0..3
+    for (int iq = tid; iq < ne10/16; iq += MMMS_CONVERT8_NT) {
+        const int G = iq / 4;
+        const int q = iq % 4;
+        const float * xq = xc + 64*G + 8*(q/2) + 4*(q%2);
+        uint32_t w[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint16_t lo, hi;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(xq[16*t + 1]*scale), "f"(xq[16*t + 0]*scale));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(xq[16*t + 3]*scale), "f"(xq[16*t + 2]*scale));
+            w[t] = (uint32_t) lo | ((uint32_t) hi << 16);
+        }
+        yc[iq] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+#else
+    GGML_UNUSED_VARS(x, y, inv_scale, ne10, ne11, ne11_pad, ne12, s11, s12, s13);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// the power of two c of a row: the largest |w| = 510*max|d| of the row times c at most 448 (half2 of c)
+template <int k>
+static __device__ __forceinline__ half2 mmms_fp8_row_scale(const char * __restrict__ xr, const int nblocks) {
+    using bl = mmms_block<k>;
+    float dmax = 0.0f;
+    for (int ib = 0; ib < nblocks; ++ib) {
+        dmax = fmaxf(dmax, fabsf(__low2float(mmms_load_d(xr, ib, bl::bs))));
+    }
+    int e = 0;
+    if (dmax > 0.0f && isfinite(dmax)) {
+        frexpf(448.0f/(510.0f*dmax), &e);
+        e = min(max(e - 1, -14), 15);
+    }
+    const float c = ldexpf(1.0f, e);
+    return make_half2(c, c);
+}
+
+// dense tile kernel as mul_mat_ms_c<k, k, nwarps, bn, false> (same tiles, stream-k split, part layout), E4M3 operands
+template <int k, int nwarps, int bn>
+static __global__ void __launch_bounds__(nwarps*WARP_SIZE)
+mul_mat_ms_c_fp8(const mmms_args a) {
+#if defined(MMMS_FP8_AVAILABLE)
+    using bl = mmms_block<k>;
+    constexpr int bm      = 16*nwarps;
+    constexpr int nthr    = nwarps*WARP_SIZE;
+    constexpr int ntn     = bn/8;
+    constexpr int npieces = bn*MMMS_BK/16;
+    constexpr int cpb     = QK_MS/MMMS_BK;
+    constexpr int sbytes  = bn*MMMS_SROW8;
+    static_assert(ntn % 2 == 0 && npieces % nthr == 0, "bad tile");
+
+    extern __shared__ half2 tile_y[];
+    const unsigned int ty0 = (unsigned int) __cvta_generic_to_shared(tile_y);
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp*WARP_SIZE + lane;
+    const int g    = lane / 4;
+    const int t    = lane % 4;
+
+    const int     nchunks = a.ne00/MMMS_BK;
+    const int64_t total   = (int64_t) a.ntiles*nchunks;
+    const int64_t it_end  = mmms_it_begin(blockIdx.x + 1, total, a.nblocks);
+    int64_t it  = mmms_it_begin(blockIdx.x, total, a.nblocks);
+    int     seg = 0;
+
+    const char * y8 = (const char *) a.y;
+
+    while (it < it_end) {
+        const int tile = it / nchunks;
+        const int kc0  = it % nchunks;
+        const int kc1  = min((int64_t) nchunks, kc0 + (it_end - it));
+        const int tn   = tile % a.ntiles_n;
+        const int tm   = (tile / a.ntiles_n) % a.ntiles_m;
+        const int iz   = tile / (a.ntiles_n*a.ntiles_m);
+        const int i12  = iz % a.ne12;
+        const int i13  = iz / a.ne12;
+        const int col0 = tn*bn;
+        const int row0 = tm*bm + 16*warp;
+
+        const char * x0 = a.x + (i13/a.r3)*a.s03 + (i12/a.r2)*a.s02;
+        const char * xa = x0 + min(row0 + g + 0, a.ne01 - 1)*a.s01;
+        const char * xb = x0 + min(row0 + g + 8, a.ne01 - 1)*a.s01;
+        const half2 ca = mmms_fp8_row_scale<k>(xa, a.ne00/QK_MS);
+        const half2 cb = mmms_fp8_row_scale<k>(xb, a.ne00/QK_MS);
+
+        const char * yz = y8 + ((int64_t) iz*a.ne11_pad + col0)*a.ne00;
+
+        auto load_y = [&](const int kc) {
+            const unsigned int dst_tile = ty0 + (kc % MMMS_NSTAGES)*sbytes;
+#pragma unroll
+            for (int i = 0; i < npieces/nthr; ++i) {
+                const int p    = i*nthr + tid;
+                const int col  = p / 4;
+                const int part = p % 4;
+                mmms_copy_16<true>(dst_tile + col*MMMS_SROW8 + 16*part, yz + (int64_t) col*a.ne00 + kc*MMMS_BK + 16*part);
+            }
+        };
+
+        uint32_t wa[bl::nwl];
+        uint32_t wb[bl::nwl];
+        half2 da;
+        half2 db;
+        auto load_words = [&](const int kc) {
+            const int ib = kc / cpb;
+            const int c  = kc % cpb;
+            mmms_load_words<k>(xa, ib, c, t, wa);
+            mmms_load_words<k>(xb, ib, c, t, wb);
+            da = mmms_load_d(xa, ib, bl::bs);
+            db = mmms_load_d(xb, ib, bl::bs);
+        };
+
+        float acc[ntn][4];
+#pragma unroll
+        for (int j = 0; j < ntn; ++j) {
+            acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+        }
+
+        load_y(kc0);
+        mmms_cp_async_commit();
+        if (kc0 + 1 < kc1) {
+            load_y(kc0 + 1);
+        }
+        mmms_cp_async_commit();
+        load_words(kc0);
+
+        for (int kc = kc0; kc < kc1; ++kc) {
+            mmms_cp_async_wait<1>();
+            __syncthreads();
+            if (kc + 2 < kc1) {
+                load_y(kc + 2);
+            }
+            mmms_cp_async_commit();
+
+            uint32_t wna[bl::nwn];
+            uint32_t wnb[bl::nwn];
+            mmms_prep<k>(wa, kc % cpb, t, wna);
+            mmms_prep<k>(wb, kc % cpb, t, wnb);
+            const half2 dca = __hmul2(da, ca); // w*c = f16(v*d)*c, exact (powers of two)
+            const half2 dcb = __hmul2(db, cb);
+            load_words(min(kc + 1, kc1 - 1));
+
+            const unsigned int ty = ty0 + (kc % MMMS_NSTAGES)*sbytes;
+
+            static_for<0, MMMS_BK/32>([&](auto s_) {
+                constexpr int s = decltype(s_)::value;
+                uint32_t f0, f1, f2, f3;
+                mmms_decode_step<k, 2*s + 0>(wna, dca, f0, f1);
+                const uint32_t a0 = mmms_e4m3x4(f0, f1);
+                mmms_decode_step<k, 2*s + 1>(wna, dca, f2, f3);
+                const uint32_t a2 = mmms_e4m3x4(f2, f3);
+                mmms_decode_step<k, 2*s + 0>(wnb, dcb, f0, f1);
+                const uint32_t a1 = mmms_e4m3x4(f0, f1);
+                mmms_decode_step<k, 2*s + 1>(wnb, dcb, f2, f3);
+                const uint32_t a3 = mmms_e4m3x4(f2, f3);
+#pragma unroll
+                for (int j = 0; j < ntn; j += 2) {
+                    const int mi = lane / 8;
+                    const int n  = 8*(j + mi/2) + lane % 8;
+                    const unsigned int addr = ty + n*MMMS_SROW8 + 32*s + 16*(mi % 2);
+                    uint32_t b[4];
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                        : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(addr));
+                    mmms_mma_fp8(acc[j + 0], a0, a1, a2, a3, b[0], b[1]);
+                    mmms_mma_fp8(acc[j + 1], a0, a1, a2, a3, b[2], b[3]);
+                }
+            });
+        }
+
+        // undo the row scale here (the stream-k parts too), the column scale with the y scale
+        const float ica = 1.0f/__low2float(ca);
+        const float icb = 1.0f/__low2float(cb);
+        if (kc0 == 0 && kc1 == nchunks) {
+            float * dz = a.dst + i13*a.s3 + i12*a.s2;
+#pragma unroll
+            for (int j = 0; j < ntn; ++j) {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int m = tm*bm + mmms_out_row(warp, lane, l);
+                    const int n = col0 + mmms_out_col(lane, j, l);
+                    if (m < a.ne01 && n < a.ne1) {
+                        dz[n*a.s1 + m] = acc[j][l]*(l < 2 ? ica : icb)*a.inv_scale[(int64_t) iz*a.ne11_pad + n];
+                    }
+                }
+            }
+        } else {
+            float * p = a.part + ((int64_t) 2*blockIdx.x + (seg == 0 ? 0 : 1))*bm*bn;
+#pragma unroll
+            for (int j = 0; j < ntn; ++j) {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    p[((warp*ntn + j)*4 + l)*WARP_SIZE + lane] = acc[j][l]*(l < 2 ? ica : icb);
+                }
+            }
+        }
+
+        it += kc1 - kc0;
+        seg++;
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // defined(MMMS_FP8_AVAILABLE)
+}
+
+template <int k, int nwarps, int bn>
+static void mul_mat_ms_c_fp8_launch(ggml_backend_cuda_context & ctx, mmms_args a) {
+    cudaStream_t stream = ctx.stream();
+    constexpr size_t nbytes_shared = MMMS_NSTAGES*bn*MMMS_SROW8;
+    auto kernel = mul_mat_ms_c_fp8<k, nwarps, bn>;
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes_shared);
+
+    const int id = ggml_cuda_get_device();
+    static int occupancy[GGML_CUDA_MAX_DEVICES] = {0};
+    if (occupancy[id] == 0) {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy[id], kernel, nwarps*WARP_SIZE, nbytes_shared));
+        occupancy[id] = std::max(occupancy[id], 1);
+    }
+    const int nslots = ggml_cuda_info().devices[id].nsm*occupancy[id];
+
+    const int    nchunks = a.ne00/MMMS_BK;
+    const double eff     = (double) a.ntiles/((a.ntiles + nslots - 1)/nslots*nslots);
+    const bool   use_sk  = eff < 0.98 && (a.ntiles >= nslots || nchunks >= 64 || bn <= 64 || 2*a.ntiles <= nslots);
+
+    const dim3 block(WARP_SIZE, nwarps, 1);
+    if (!use_sk) {
+        a.nblocks = a.ntiles;
+        kernel<<<a.ntiles, block, nbytes_shared, stream>>>(a);
+        return;
+    }
+    const int64_t total = (int64_t) a.ntiles*nchunks;
+    a.nblocks = (int) std::max<int64_t>(1, std::min<int64_t>(nslots, total/MMMS_SK_MIN_CHUNKS));
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) 2*a.nblocks*16*nwarps*bn);
+    a.part = part.get();
+    kernel<<<a.nblocks, block, nbytes_shared, stream>>>(a);
+    mul_mat_ms_c_fixup<nwarps, bn><<<a.ntiles, block, 0, stream>>>(a);
+}
+
+// whether the opt-in FP8 path runs a dense prompt matmul: GGML_CUDA_MMMS_FP8=1, an FP8 tensor core GPU (sm_89+) and a build for one
+static bool mmms_use_fp8(const int id) {
+    static const bool env = getenv("GGML_CUDA_MMMS_FP8") != nullptr && atoi(getenv("GGML_CUDA_MMMS_FP8")) != 0;
+    if (!env) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[id].cc;
+    return fp8_mma_hardware_available(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_ADA_LOVELACE;
+}
+
+// the dense prompt matmul on the FP8 path: y8 (not kept), 128 column tiles of 16 or 8 warps as on the f16 path
+static void ggml_cuda_mul_mat_ms_fp8(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const int nwarps) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+    cudaStream_t stream = ctx.stream();
+    constexpr int bn = 128;
+    const int64_t ne11_pad = GGML_PAD(ne11, bn);
+    const size_t  y_size   = (size_t) ne12*ne13*ne11_pad*ne10;
+    ggml_cuda_pool_alloc<char> yb(ctx.pool(), y_size + (size_t) ne12*ne13*ne11_pad*sizeof(float));
+    float * inv_scale = (float *) (yb.get() + y_size);
+    {
+        const dim3 grid(ne12*ne13*ne11_pad);
+        mmms_convert_y8<<<grid, MMMS_CONVERT8_NT, 0, stream>>>((const float *) src1->data, (uint4 *) yb.get(), inv_scale,
+            ne10, ne11, ne11_pad, ne12, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float));
+        CUDA_CHECK(cudaGetLastError());
+    }
+    mmms_args a = {};
+    a.x = (const char *) src0->data; a.y = (const half2 *) yb.get(); a.inv_scale = inv_scale; a.dst = (float *) dst->data;
+    a.ne00 = ne00; a.ne01 = ne01; a.s01 = nb01; a.s02 = nb02; a.s03 = nb03;
+    a.ne1 = ne11; a.ne11_pad = ne11_pad; a.ne12 = ne12; a.ne13 = ne13; a.r2 = ne12/ne02; a.r3 = ne13/ne03;
+    a.s1 = nb1/sizeof(float); a.s2 = nb2/sizeof(float); a.s3 = nb3/sizeof(float);
+    a.ntiles_m = (ne01 + 16*nwarps - 1)/(16*nwarps);
+    a.ntiles_n = ne11_pad/bn;
+    a.ntiles   = a.ntiles_m*a.ntiles_n*ne12*ne13;
+#define MMMS_FP8_CASE(k_) \
+    case GGML_TYPE_MS_C##k_: \
+        if (nwarps == 16) { mul_mat_ms_c_fp8_launch<k_, 16, bn>(ctx, a); } else { mul_mat_ms_c_fp8_launch<k_, 8, bn>(ctx, a); } \
+        break;
+    switch (src0->type) {
+        MMMS_FP8_CASE(1) MMMS_FP8_CASE(2) MMMS_FP8_CASE(3) MMMS_FP8_CASE(4) MMMS_FP8_CASE(5) MMMS_FP8_CASE(6)
+        default:
+            GGML_ABORT("fatal error");
+    }
+#undef MMMS_FP8_CASE
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // gate/up fusion: the 128 column tile, nwarps/2 warps on the gate rows and as many on the same rows of the up weights
 #define MMMS_GLU_BN 128
 
@@ -1564,6 +1939,12 @@ static void ggml_cuda_mul_mat_ms_impl(ggml_backend_cuda_context & ctx, const ggm
     }
 
     const bool stream_k = true;
+
+    // opt-in FP8 tensor cores (lossy, GGML_CUDA_MMMS_FP8=1): dense 128 column tiles only
+    if (src0_up == nullptr && bn == 128 && mmms_use_fp8(id)) {
+        ggml_cuda_mul_mat_ms_fp8(ctx, src0, src1, dst, nwarps);
+        return;
+    }
 
     const int ne11_pad = GGML_PAD(ne11, bn);
 
