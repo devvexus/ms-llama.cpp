@@ -833,11 +833,11 @@ static __device__ __forceinline__ void mmms_sc_load(
     const uint32_t * wp = (const uint32_t *) (xr + (int64_t) ib*bl::bs) + base;
 #pragma unroll
     for (int i = 0; i < mmms_sc_block<k>::nw; ++i) {
-#if defined(TURING_MMA_AVAILABLE)
+#if defined(AMPERE_MMA_AVAILABLE) // L2::256B needs sm_80+
         asm volatile("ld.global.L1::evict_first.L2::256B.u32 %0, [%1];" : "=r"(w[i]) : "l"(wp + i));
 #else
         w[i] = wp[i];
-#endif // defined(TURING_MMA_AVAILABLE)
+#endif // defined(AMPERE_MMA_AVAILABLE)
     }
     d = mmms_load_d(xr, ib, bl::bs);
 }
