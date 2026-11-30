@@ -1951,21 +1951,25 @@ static bool mmms_old_id() {
     return old;
 }
 
-// The constants tuned on the GB10 run only on the hardware they were measured on, compute capability 12.1 (GB10: RTX Spark,
-// DGX Spark): the MUL_MAT_ID tile widths and warps of the f32 sums, the code words two chunks ahead, 2-4 blocks per SM, the
-// short-K kernel. Elsewhere the constants of ms-frac-widths, so no device runs slower kernels than before.
+// The tuned constants (the MUL_MAT_ID tile widths and warps, the code words two chunks ahead, 2-4 blocks per SM, the short-K
+// kernel) run only on the hardware and sum mode they were measured on; elsewhere the constants of ms-frac-widths, so no device
+// runs slower kernels than before:
+// - compute capability 12.1 (GB10: RTX Spark, DGX Spark), f32 and f16 sums;
+// - compute capability 8.9 with f16 sums (GeForce Ada). RTX 4080 SUPER (M1, 155d3bfa1, 3 alternating rounds): 35B MS2.7pe
+//   pp512/pp2048 1.140/1.144 vs ms-frac-widths (untuned 1.110/1.106), tg 1.003; 27B MS2.7 1.000/0.999/1.001; byte-identical
+//   logits; test-backend-ops ms_c 841/841. Ada with f32 sums (RTX 6000 Ada, L4, L40) was not measured.
 // GGML_CUDA_MMMS_TUNED=0|1 overrides (to measure a new device).
-static bool mmms_tuned(const int id) {
-    static int choice[GGML_CUDA_MAX_DEVICES] = {0}; // 0: not decided yet, 1: tuned, 2: not
+static bool mmms_tuned(const int id, const bool acc_f16) {
+    static int choice[GGML_CUDA_MAX_DEVICES] = {0}; // 0: not decided yet, 1: env on, 2: env off, 3: by device
     if (choice[id] == 0) {
         const char * e = getenv("GGML_CUDA_MMMS_TUNED");
-        if (e != nullptr) {
-            choice[id] = atoi(e) != 0 ? 1 : 2;
-        } else {
-            choice[id] = ggml_cuda_info().devices[id].cc == 1210 ? 1 : 2;
-        }
+        choice[id] = e == nullptr ? 3 : atoi(e) != 0 ? 1 : 2;
     }
-    return choice[id] == 1;
+    if (choice[id] != 3) {
+        return choice[id] == 1;
+    }
+    const int cc = ggml_cuda_info().devices[id].cc;
+    return cc == 1210 || (cc == 890 && acc_f16);
 }
 
 // the f16 y kept for src1 by an earlier op of this graph evaluation: the same tensor in the layout of this path, or the natural
@@ -2597,9 +2601,9 @@ static bool mmms_id_glu_fits(const int id, const int n_groups, const int64_t n_e
 // the n tiles past the last pair are skipped (GB10, Qwen3.6-35B-A3B prompt of 512: 32 columns 2400 tok/s, 64: 2340, 16: 2130).
 // tuned: the 8 warp tile of the f32 sums, on mmms_tuned devices where it runs with the occupancy of the GB10 (2 blocks per SM up
 // to 64 columns, 1 with 128); else the tile widths of ms-frac-widths (and its 4 warps up to 32 columns).
-static bool mmms_id_tuned_fits(const int bn) {
+static bool mmms_id_tuned_fits(const int bn, const bool acc_f16) {
     const int id = ggml_cuda_get_device();
-    return mmms_tuned(id) && mmms_occupancy_fits(id, mmms_id_nbytes(bn), 8*WARP_SIZE, bn <= 64 ? 2 : 1);
+    return mmms_tuned(id, acc_f16) && mmms_occupancy_fits(id, mmms_id_nbytes(bn), 8*WARP_SIZE, bn <= 64 ? 2 : 1);
 }
 
 #ifndef MMMS_F16_TUNED_TILE
@@ -2607,21 +2611,21 @@ static bool mmms_id_tuned_fits(const int bn) {
 #endif
 
 // tuned_max: the widest tile the tuned rule may pick (0: the rule of ms-frac-widths only)
-static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const int tuned_max, bool * tuned = nullptr) {
+static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const int tuned_max, const bool acc_f16, bool * tuned = nullptr) {
     static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
     if (tuned) {
         *tuned = false;
     }
     if (bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128) {
         if (tuned) {
-            *tuned = bn_env >= 32 && bn_env <= tuned_max && mmms_id_tuned_fits(bn_env);
+            *tuned = bn_env >= 32 && bn_env <= tuned_max && mmms_id_tuned_fits(bn_env, acc_f16);
         }
         return bn_env;
     }
     const int64_t mean = (n_pairs + n_expert - 1)/n_expert;
     {
         const int bn = mean <= 16 ? 32 : mean <= 32 ? 64 : 128;
-        if (bn <= tuned_max && mmms_id_tuned_fits(bn)) {
+        if (bn <= tuned_max && mmms_id_tuned_fits(bn, acc_f16)) {
             if (tuned) {
                 *tuned = true;
             }
@@ -2648,7 +2652,7 @@ static void ggml_cuda_mul_mat_ms_id_old(ggml_backend_cuda_context & ctx, const g
     const int     n_used  = ids->ne[0];
     const int     n_pairs = ne12*n_used;
     const bool    acc_f16 = mmms_use_f16_sums(ggml_cuda_get_device());
-    const int     bn      = mmms_id_bn(n_pairs, n_expert, /*tuned_max =*/ 0);
+    const int     bn      = mmms_id_bn(n_pairs, n_expert, /*tuned_max =*/ 0, acc_f16);
     const int     nwarps  = bn <= 32 ? 4 : 8;
 
     int64_t ne02_max = 0;
@@ -2728,9 +2732,9 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
     const int64_t n_expert = map ? map->ne[0] : ne02;
     const int     id       = ggml_cuda_get_device();
     const bool    acc_f16  = mmms_use_f16_sums(id);
-    const bool    tn       = mmms_tuned(id);
+    const bool    tn       = mmms_tuned(id, acc_f16);
     bool          tuned    = false;
-    const int     bn0      = mmms_id_bn(n_pairs, n_expert, !acc_f16 ? 128 : MMMS_F16_TUNED_TILE ? 32 : 0, &tuned);
+    const int     bn0      = mmms_id_bn(n_pairs, n_expert, !acc_f16 ? 128 : MMMS_F16_TUNED_TILE ? 32 : 0, acc_f16, &tuned);
     const int     bn       = node_up ? std::min(std::max(bn0, 32), 64) : bn0;
     static const int nw_env = getenv("GGML_CUDA_MMMS_ID_NW") ? atoi(getenv("GGML_CUDA_MMMS_ID_NW")) : 0;
     const bool    nw_valid = (nw_env == 8 && (bn == 32 || bn == 64)) || (nw_env == 4 && bn == 32); // GGML_CUDA_MMMS_ID_NW
