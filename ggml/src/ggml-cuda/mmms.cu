@@ -711,9 +711,8 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
 
 // k_up: the type of the up weights with glu (the gate and up warps run the body of their own type, the barriers match)
 // tc (ids): the constants tuned on the GB10 (code words two chunks ahead, 2-4 blocks per SM), else those of ms-frac-widths
-template <int k, int k_up, int nwarps, int bn, bool acc_f16, bool glu = false, bool ids = false, bool tc = true>
-static __global__ void __launch_bounds__(nwarps*WARP_SIZE, ids && tc ? (nwarps <= 4 ? 4 : 2) : 1)
-mul_mat_ms_c(const mmms_args a) {
+template <int k, int k_up, int nwarps, int bn, bool acc_f16, bool glu, bool ids, bool tc>
+static __device__ __forceinline__ void mul_mat_ms_c_kernel_body(const mmms_args & a) {
     if constexpr (glu && k != k_up) {
         if (threadIdx.y >= nwarps/2) {
             mul_mat_ms_c_body<k_up, nwarps, bn, acc_f16, glu, ids, tc>(a, a.x_up, a.s01_up, a.s02_up, a.s03_up);
@@ -726,6 +725,20 @@ mul_mat_ms_c(const mmms_args a) {
     } else {
         mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, ids, tc>(a, a.x, a.s01, a.s02, a.s03);
     }
+}
+
+// the launch bounds of ms-frac-widths (no block minimum: an explicit minimum of 1 lets ptxas take up to 255 registers)
+template <int k, int k_up, int nwarps, int bn, bool acc_f16, bool glu = false, bool ids = false, bool tc = true>
+static __global__ void __launch_bounds__(nwarps*WARP_SIZE)
+mul_mat_ms_c(const mmms_args a) {
+    mul_mat_ms_c_kernel_body<k, k_up, nwarps, bn, acc_f16, glu, ids, tc>(a);
+}
+
+// the tuned MUL_MAT_ID kernels (cc 12.1): 2 (8 warps) or 4 (4 warps) blocks per SM
+template <int k, int k_up, int nwarps, int bn, bool acc_f16, bool glu, bool ids, bool tc>
+static __global__ void __launch_bounds__(nwarps*WARP_SIZE, nwarps <= 4 ? 4 : 2)
+mul_mat_ms_c_tuned(const mmms_args a) {
+    mul_mat_ms_c_kernel_body<k, k_up, nwarps, bn, acc_f16, glu, ids, tc>(a);
 }
 
 // sums the parts of the tiles that more than one block worked on, in block order
@@ -1187,7 +1200,12 @@ static void mul_mat_ms_c_launch(ggml_backend_cuda_context & ctx, mmms_args a, co
     cudaStream_t stream = ctx.stream();
     // ids: the columns of the tile after the y stages
     constexpr size_t nbytes_shared = mmms_nbytes_shared<bn>() + (ids ? 2*bn*sizeof(int) : 0);
-    auto kernel = mul_mat_ms_c<k, k_up, nwarps, bn, acc_f16, glu, ids, tc>;
+    void (*kernel)(const mmms_args) = nullptr;
+    if constexpr (ids && tc) {
+        kernel = mul_mat_ms_c_tuned<k, k_up, nwarps, bn, acc_f16, glu, ids, tc>;
+    } else {
+        kernel = mul_mat_ms_c<k, k_up, nwarps, bn, acc_f16, glu, ids, tc>;
+    }
     CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes_shared);
 
     const int id = ggml_cuda_get_device();
