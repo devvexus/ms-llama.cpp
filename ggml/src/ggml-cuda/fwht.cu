@@ -28,9 +28,9 @@ struct fwht_gather {
     int64_t s0, s1, s2, s3;
 };
 
-template <typename T>
+template <bool gath, typename T>
 static __device__ __forceinline__ float fwht_load(const T * src, const int64_t i, const fwht_gather & gth) {
-    if (!gth.on) {
+    if constexpr (!gath) {
         return ggml_cuda_cast<float>(src[i]);
     }
     const uint32_t f  = (uint32_t) i;
@@ -49,8 +49,9 @@ static __device__ __forceinline__ int fwht_mmms_pos(const int k) {
 
 // fused: multiply src by row r % v_rows of v before the transform, and also write the result to dst_q8_1 if it is not null
 // (n_rows*N/QK8_1 q8_1 blocks, then as many block_y16 for the MS_C mat-vec), and the f16 y of the MS prompt matmuls to y16 and
-// 1/scale to y_is if they are not null
-template <int N, typename T, bool fused>
+// 1/scale to y_is if they are not null. y16w, gath: the y16 write and the view gather are compiled in (else the kernel is the one
+// of ms-frac-widths, register for register)
+template <int N, typename T, bool fused, bool y16w = false, bool gath = false>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
 __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale, const float * v, const int64_t v_rows,
         block_q8_1 * dst_q8_1, half * y16, float * y_is, const fwht_gather gth) {
@@ -62,8 +63,8 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
         return;
     }
 
-    const int64_t i_row = r * N; // flat index of the first value of the row in src (gth)
-    if (!gth.on) {
+    [[maybe_unused]] const int64_t i_row = r * N; // flat index of the first value of the row in src (gth)
+    if constexpr (!gath) {
         src += r * N;
     }
     dst += r * N;
@@ -78,7 +79,7 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
     ggml_cuda_pdl_sync();
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
-        float x = fwht_load(src, (gth.on ? i_row : 0) + i * warp_size + lane, gth);
+        float x = fwht_load<gath>(src, (gath ? i_row : 0) + i * warp_size + lane, gth);
         if constexpr (fused) {
             x *= v[i * warp_size + lane];
         }
@@ -126,7 +127,7 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
                 quantize_q8_1_y16_value(dst_q8_1 + (i * warp_size + lane) / QK8_1, y16b + (i * warp_size + lane) / QK8_1, lane % QK8_1, reg[i]);
             }
         }
-        if constexpr (N % 64 == 0) {
+        if constexpr (N % 64 == 0 && y16w) {
             if (y16 != nullptr) {
                 __shared__ half ysh[4][N];
                 float amax = 0.0f;
@@ -157,7 +158,7 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
 // Wide blocks: one row per thread block instead of per warp, so each thread keeps N/NT
 // values rather than N/32. Stages below the warp width still shuffle, those up to the
 // block width go through shared memory, and the rest stay in registers.
-template <int N, int NT, typename T, bool fused>
+template <int N, int NT, typename T, bool fused, bool y16w = false, bool gath = false>
 __launch_bounds__(NT, 1)
 __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows, const float scale, const float * v, const int64_t v_rows,
         block_q8_1 * dst_q8_1, half * y16, float * y_is, const fwht_gather gth) {
@@ -172,8 +173,8 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
         return;
     }
 
-    const int64_t i_row = r * N; // flat index of the first value of the row in src (gth)
-    if (!gth.on) {
+    [[maybe_unused]] const int64_t i_row = r * N; // flat index of the first value of the row in src (gth)
+    if constexpr (!gath) {
         src += r * N;
     }
     dst += r * N;
@@ -189,7 +190,7 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     float reg[NE];
 #pragma unroll
     for (int i = 0; i < NE; ++i) {
-        float x = fwht_load(src, (gth.on ? i_row : 0) + i * NT + tid, gth);
+        float x = fwht_load<gath>(src, (gath ? i_row : 0) + i * NT + tid, gth);
         if constexpr (fused) {
             x *= v[i * NT + tid];
         }
@@ -253,7 +254,7 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
                 quantize_q8_1_y16_value(dst_q8_1 + (i * NT + tid) / QK8_1, y16b + (i * NT + tid) / QK8_1, tid % QK8_1, reg[i]);
             }
         }
-        if (y16 != nullptr) {
+        if constexpr (y16w) {
             __shared__ float wmax[NT/warp_size];
             float amax = 0.0f;
 #pragma unroll
@@ -288,9 +289,9 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     }
 }
 
-template <typename T, bool fused>
-static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const T * src_d, ggml_tensor * dst, const float * v_d, const int64_t v_rows,
-        block_q8_1 * dst_q8_1, half * y16 = nullptr, float * y_is = nullptr, const fwht_gather gth = {}) {
+template <typename T, bool fused, bool y16w, bool gath>
+static bool ggml_cuda_op_fwht_impl_t(ggml_backend_cuda_context & ctx, const T * src_d, ggml_tensor * dst, const float * v_d, const int64_t v_rows,
+        block_q8_1 * dst_q8_1, half * y16, float * y_is, const fwht_gather gth) {
     const int     n    = dst->ne[0];
     const int64_t rows = ggml_nrows(dst);
 
@@ -311,16 +312,16 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const T * sr
 
     switch (n) {
         case 64:
-            ggml_cuda_kernel_launch(fwht_cuda<64, T, fused>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+            ggml_cuda_kernel_launch(fwht_cuda<64, T, fused, y16w, gath>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
             return true;
         case 128:
-            ggml_cuda_kernel_launch(fwht_cuda<128, T, fused>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+            ggml_cuda_kernel_launch(fwht_cuda<128, T, fused, y16w, gath>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
             return true;
         case 256:
-            ggml_cuda_kernel_launch(fwht_cuda<256, T, fused>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+            ggml_cuda_kernel_launch(fwht_cuda<256, T, fused, y16w, gath>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
             return true;
         case 512:
-            ggml_cuda_kernel_launch(fwht_cuda<512, T, fused>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+            ggml_cuda_kernel_launch(fwht_cuda<512, T, fused, y16w, gath>, launch_params, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
             return true;
         default:
             break;
@@ -337,23 +338,40 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const T * sr
 
         switch (n) {
             case 1024:
-                ggml_cuda_kernel_launch(fwht_cuda_block<1024, nt, T, fused>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+                ggml_cuda_kernel_launch(fwht_cuda_block<1024, nt, T, fused, y16w, gath>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
                 return true;
             case 2048:
-                ggml_cuda_kernel_launch(fwht_cuda_block<2048, nt, T, fused>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+                ggml_cuda_kernel_launch(fwht_cuda_block<2048, nt, T, fused, y16w, gath>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
                 return true;
             case 4096:
-                ggml_cuda_kernel_launch(fwht_cuda_block<4096, nt, T, fused>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+                ggml_cuda_kernel_launch(fwht_cuda_block<4096, nt, T, fused, y16w, gath>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
                 return true;
 #if !defined(GGML_USE_MUSA)
             // 32 KB of shared memory, above the MUSA limit; falls back there
             case 8192:
-                ggml_cuda_kernel_launch(fwht_cuda_block<8192, nt, T, fused>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+                ggml_cuda_kernel_launch(fwht_cuda_block<8192, nt, T, fused, y16w, gath>, launch_params_w, src_d, dst_d, rows, scale, v_d, v_rows, dst_q8_1, y16, y_is, gth);
                 return true;
 #endif // !defined(GGML_USE_MUSA)
             default:
                 return false;
         }
+    }
+}
+
+// the kernels with the y16 write / the view gather only where they are used
+template <typename T, bool fused>
+static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const T * src_d, ggml_tensor * dst, const float * v_d, const int64_t v_rows,
+        block_q8_1 * dst_q8_1, half * y16 = nullptr, float * y_is = nullptr, const fwht_gather gth = {}) {
+    if constexpr (fused) {
+        if (y16 != nullptr) {
+            return gth.on ? ggml_cuda_op_fwht_impl_t<T, true, true, true >(ctx, src_d, dst, v_d, v_rows, dst_q8_1, y16, y_is, gth)
+                          : ggml_cuda_op_fwht_impl_t<T, true, true, false>(ctx, src_d, dst, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+        }
+        return gth.on ? ggml_cuda_op_fwht_impl_t<T, true, false, true >(ctx, src_d, dst, v_d, v_rows, dst_q8_1, y16, y_is, gth)
+                      : ggml_cuda_op_fwht_impl_t<T, true, false, false>(ctx, src_d, dst, v_d, v_rows, dst_q8_1, y16, y_is, gth);
+    } else {
+        GGML_ASSERT(y16 == nullptr && !gth.on);
+        return ggml_cuda_op_fwht_impl_t<T, false, false, false>(ctx, src_d, dst, v_d, v_rows, dst_q8_1, y16, y_is, gth);
     }
 }
 
