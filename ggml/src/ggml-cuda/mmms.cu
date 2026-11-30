@@ -346,6 +346,9 @@ static __device__ __forceinline__ half2 mmms_load_d(const char * __restrict__ xr
 // and mul_mat_ms_c_fixup adds them in block order.
 #define MMMS_NSTAGES 3
 #define MMMS_SK_MIN_CHUNKS 8 // stream-k: fewest chunks per block
+#ifndef MMMS_ID_PF2
+#define MMMS_ID_PF2 1 // ids: the code words two chunks ahead (compile-time switch)
+#endif
 #ifndef MMMS_DENSE_PF2
 #define MMMS_DENSE_PF2 0 // dense: the code words two chunks ahead too (GB10: no gain measured, 16 warps would spill)
 #endif
@@ -392,7 +395,7 @@ static __device__ __forceinline__ int mmms_out_col(const int lane, const int j, 
 // the tile is written as glu(gate, up); one block per tile (no stream-k), bm = 8*nwarps output rows
 // ids (MUL_MAT_ID): column tile tn is a.tile_spec[tn], up to bn sorted (token, slot) pairs of one expert; y holds the src1
 // columns in their own order, each pair reads its src1 column and writes its dst column; one block per tile (no stream-k)
-template <int k, int nwarps, int bn, bool acc_f16, bool glu, bool ids>
+template <int k, int nwarps, int bn, bool acc_f16, bool glu, bool ids, bool tc>
 static __device__ __forceinline__ void mul_mat_ms_c_body(
         const mmms_args & a, const char * __restrict__ xw, const int64_t s01, const int64_t s02, const int64_t s03) {
 #if defined(TURING_MMA_AVAILABLE)
@@ -480,7 +483,7 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
         };
 
         // the words of the next chunk; ids (memory bound, few columns per weight): also those of the chunk after it
-        constexpr bool pf2 = ids || (!glu && MMMS_DENSE_PF2 && nwarps <= 8);
+        constexpr bool pf2 = (ids && tc && MMMS_ID_PF2) || (!glu && MMMS_DENSE_PF2 && nwarps <= 8);
         uint32_t wa[bl::nwl];
         uint32_t wb[bl::nwl];
         half2 da;
@@ -707,20 +710,21 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
 }
 
 // k_up: the type of the up weights with glu (the gate and up warps run the body of their own type, the barriers match)
-template <int k, int k_up, int nwarps, int bn, bool acc_f16, bool glu = false, bool ids = false>
-static __global__ void __launch_bounds__(nwarps*WARP_SIZE, ids ? (nwarps <= 4 ? 4 : 2) : 1)
+// tc (ids): the constants tuned on the GB10 (code words two chunks ahead, 2-4 blocks per SM), else those of ms-frac-widths
+template <int k, int k_up, int nwarps, int bn, bool acc_f16, bool glu = false, bool ids = false, bool tc = true>
+static __global__ void __launch_bounds__(nwarps*WARP_SIZE, ids && tc ? (nwarps <= 4 ? 4 : 2) : 1)
 mul_mat_ms_c(const mmms_args a) {
     if constexpr (glu && k != k_up) {
         if (threadIdx.y >= nwarps/2) {
-            mul_mat_ms_c_body<k_up, nwarps, bn, acc_f16, glu, ids>(a, a.x_up, a.s01_up, a.s02_up, a.s03_up);
+            mul_mat_ms_c_body<k_up, nwarps, bn, acc_f16, glu, ids, tc>(a, a.x_up, a.s01_up, a.s02_up, a.s03_up);
         } else {
-            mul_mat_ms_c_body<k,    nwarps, bn, acc_f16, glu, ids>(a, a.x,    a.s01,    a.s02,    a.s03);
+            mul_mat_ms_c_body<k,    nwarps, bn, acc_f16, glu, ids, tc>(a, a.x,    a.s01,    a.s02,    a.s03);
         }
     } else if constexpr (glu) {
         const bool up = threadIdx.y >= nwarps/2;
-        mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, ids>(a, up ? a.x_up : a.x, up ? a.s01_up : a.s01, up ? a.s02_up : a.s02, up ? a.s03_up : a.s03);
+        mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, ids, tc>(a, up ? a.x_up : a.x, up ? a.s01_up : a.s01, up ? a.s02_up : a.s02, up ? a.s03_up : a.s03);
     } else {
-        mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, ids>(a, a.x, a.s01, a.s02, a.s03);
+        mul_mat_ms_c_body<k, nwarps, bn, acc_f16, glu, ids, tc>(a, a.x, a.s01, a.s02, a.s03);
     }
 }
 
@@ -1178,12 +1182,12 @@ bool ggml_cuda_should_use_mmms(enum ggml_type type, int cc, int64_t ne11) {
     return !disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && (ne11 > MMVQ_MAX_BATCH_SIZE || small);
 }
 
-template <int k, int nwarps, int bn, bool acc_f16, bool glu = false, int k_up = k, bool ids = false>
+template <int k, int nwarps, int bn, bool acc_f16, bool glu = false, int k_up = k, bool ids = false, bool tc = true>
 static void mul_mat_ms_c_launch(ggml_backend_cuda_context & ctx, mmms_args a, const bool stream_k) {
     cudaStream_t stream = ctx.stream();
     // ids: the columns of the tile after the y stages
     constexpr size_t nbytes_shared = mmms_nbytes_shared<bn>() + (ids ? 2*bn*sizeof(int) : 0);
-    auto kernel = mul_mat_ms_c<k, k_up, nwarps, bn, acc_f16, glu, ids>;
+    auto kernel = mul_mat_ms_c<k, k_up, nwarps, bn, acc_f16, glu, ids, tc>;
     CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes_shared);
 
     const int id = ggml_cuda_get_device();
@@ -1860,6 +1864,57 @@ static bool mmms_use_f16_sums(const int id) {
     return choice[id] == 1;
 }
 
+// shared memory per SM, the part of it reserved per block, threads per SM (cudaDeviceProp, once per device)
+struct mmms_sm_info {
+    size_t smem_sm;
+    size_t smem_rsv;
+    int    threads_sm;
+};
+static const mmms_sm_info & mmms_sm(const int id) {
+    static mmms_sm_info info[GGML_CUDA_MAX_DEVICES] = {};
+    if (info[id].smem_sm == 0) {
+        cudaDeviceProp prop;
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
+        info[id].smem_rsv   = prop.reservedSharedMemPerBlock;
+        info[id].threads_sm = prop.maxThreadsPerMultiProcessor;
+        info[id].smem_sm    = prop.sharedMemPerMultiprocessor;
+    }
+    return info[id];
+}
+
+// The gate of the MUL_MAT_ID paths tuned on the GB10: nblocks blocks of nthreads threads and nbytes of dynamic shared memory
+// fit on one SM of this device at the same time, the occupancy they were measured with (the registers for it are fixed by
+// their __launch_bounds__, 64K per SM on every supported arch). Else the caller keeps the path of ms-frac-widths.
+static bool mmms_occupancy_fits(const int id, const size_t nbytes, const int nthreads, const int nblocks) {
+    const mmms_sm_info & s = mmms_sm(id);
+    return nbytes <= ggml_cuda_info().devices[id].smpbo && (size_t) nblocks*(nbytes + s.smem_rsv) <= s.smem_sm &&
+        nblocks*nthreads <= s.threads_sm;
+}
+
+// GGML_CUDA_MMMS_OLD_ID=1: MUL_MAT_ID as in ms-frac-widths (the ids helper per group, its tile widths, no gate/up fusion,
+// no short-K kernel)
+static bool mmms_old_id() {
+    static const bool old = getenv("GGML_CUDA_MMMS_OLD_ID") != nullptr;
+    return old;
+}
+
+// The constants tuned on the GB10 run only on the hardware they were measured on, compute capability 12.1 (GB10: RTX Spark,
+// DGX Spark): the MUL_MAT_ID tile widths and warps of the f32 sums, the code words two chunks ahead, 2-4 blocks per SM, the
+// short-K kernel. Elsewhere the constants of ms-frac-widths, so no device runs slower kernels than before.
+// GGML_CUDA_MMMS_TUNED=0|1 overrides (to measure a new device).
+static bool mmms_tuned(const int id) {
+    static int choice[GGML_CUDA_MAX_DEVICES] = {0}; // 0: not decided yet, 1: tuned, 2: not
+    if (choice[id] == 0) {
+        const char * e = getenv("GGML_CUDA_MMMS_TUNED");
+        if (e != nullptr) {
+            choice[id] = atoi(e) != 0 ? 1 : 2;
+        } else {
+            choice[id] = ggml_cuda_info().devices[id].cc == 1210 ? 1 : 2;
+        }
+    }
+    return choice[id] == 1;
+}
+
 // the f16 y kept for src1 by an earlier op of this graph evaluation: the same tensor in the layout of this path, or the natural
 // layout written by the input rotation (row r of the rotated tensor is column r) read through a contiguous view of the whole tensor
 static bool mmms_y_hit(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const bool ids_layout, const int64_t ne11_pad) {
@@ -2241,15 +2296,23 @@ bool ggml_cuda_should_use_mmms_id(const ggml_tensor * src0, const ggml_tensor * 
 }
 
 template <int k>
-static void mul_mat_ms_c_id_switch(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool acc_f16, const mmms_args & a) {
-#define MMMS_ID_CASE(nw_, bn_)                                                                              \
-    if (nwarps == nw_ && bn == bn_) {                                                                       \
-        if (acc_f16) { mul_mat_ms_c_launch<k, nw_, bn_, true,  false, k, true>(ctx, a, /*stream_k =*/ false); } \
-        else         { mul_mat_ms_c_launch<k, nw_, bn_, false, false, k, true>(ctx, a, /*stream_k =*/ false); } \
-        return;                                                                                             \
+static void mul_mat_ms_c_id_switch(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool acc_f16, const bool tn,
+        const mmms_args & a) {
+#define MMMS_ID_LAUNCH(nw_, bn_, tn_)                                                                              \
+    if (acc_f16) { mul_mat_ms_c_launch<k, nw_, bn_, true,  false, k, true, tn_>(ctx, a, /*stream_k =*/ false); }   \
+    else         { mul_mat_ms_c_launch<k, nw_, bn_, false, false, k, true, tn_>(ctx, a, /*stream_k =*/ false); }
+#define MMMS_ID_CASE(nw_, bn_)                                                                                     \
+    if (nwarps == nw_ && bn == bn_) {                                                                              \
+        if (tn) { MMMS_ID_LAUNCH(nw_, bn_, true) } else { MMMS_ID_LAUNCH(nw_, bn_, false) }                        \
+        return;                                                                                                    \
     }
-    MMMS_ID_CASE(8, 128) MMMS_ID_CASE(8, 64) MMMS_ID_CASE(8, 32) MMMS_ID_CASE(4, 32) MMMS_ID_CASE(4, 16)
+    MMMS_ID_CASE(8, 128) MMMS_ID_CASE(8, 64) MMMS_ID_CASE(4, 32) MMMS_ID_CASE(4, 16)
+    if (nwarps == 8 && bn == 32) {
+        MMMS_ID_LAUNCH(8, 32, true)
+        return;
+    }
 #undef MMMS_ID_CASE
+#undef MMMS_ID_LAUNCH
     GGML_ABORT("fatal error");
 }
 
@@ -2286,13 +2349,13 @@ static __device__ __forceinline__ void mmms_sort_group(const int32_t * __restric
 static __global__ void __launch_bounds__(MMMS_SORT_NT)
 mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ map_a, const int32_t * __restrict__ map_b,
         int32_t * __restrict__ ids_dst, const mmms_sort_args sa, const int n_tokens, const int n_used, const int si1, const int n_expert,
-        const int bn) {
+        const int bn, const int chunk_n) {
     extern __shared__ int sort_sm[];
     int * hist  = sort_sm;                       // pairs per expert
     int * off   = hist  + n_expert;              // first sorted pair of the expert
     int * tbase = off   + n_expert;              // first tile of the expert in its group
     int * inv   = tbase + n_expert;              // [group][index in the (gate) group] -> expert
-    int * chunk = inv   + sa.n_groups*n_expert;  // the expert ids of MMMS_SORT_CHUNK pairs
+    int * chunk = inv   + sa.n_groups*n_expert;  // the expert ids of chunk_n pairs
 
     const int tid     = threadIdx.x;
     const int lane    = tid % WARP_SIZE;
@@ -2384,8 +2447,8 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ map
         }
     }
     int done = 0;
-    for (int c0 = 0; c0 < n_pairs; c0 += MMMS_SORT_CHUNK) {
-        const int c1 = min(n_pairs, c0 + MMMS_SORT_CHUNK);
+    for (int c0 = 0; c0 < n_pairs; c0 += chunk_n) {
+        const int c1 = min(n_pairs, c0 + chunk_n);
         __syncthreads();
         for (int i = c0 + tid; i < c1; i += MMMS_SORT_NT) {
             chunk[i - c0] = ids[(int64_t) (i / n_used)*si1 + i % n_used];
@@ -2409,21 +2472,24 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ map
 #define MMMS_ID_GLU_NW 8
 
 template <int k, int k_up>
-static void mul_mat_ms_c_id_glu(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const mmms_args & a) {
+static void mul_mat_ms_c_id_glu(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool tn, const mmms_args & a) {
     GGML_ASSERT(nwarps == MMMS_ID_GLU_NW && (bn == 32 || bn == 64));
     if (bn == 32) {
-        mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 32, false, true, k_up, true>(ctx, a, /*stream_k =*/ false);
+        if (tn) { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 32, false, true, k_up, true, true >(ctx, a, /*stream_k =*/ false); }
+        else    { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 32, false, true, k_up, true, false>(ctx, a, /*stream_k =*/ false); }
     } else {
-        mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 64, false, true, k_up, true>(ctx, a, /*stream_k =*/ false);
+        if (tn) { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 64, false, true, k_up, true, true >(ctx, a, /*stream_k =*/ false); }
+        else    { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 64, false, true, k_up, true, false>(ctx, a, /*stream_k =*/ false); }
     }
 }
 
 template <int k>
-static void mul_mat_ms_c_id_glu_switch(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const int k_up, const mmms_args & a) {
+static void mul_mat_ms_c_id_glu_switch(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool tn, const int k_up,
+        const mmms_args & a) {
 #define MMMS_ID_GLU_CASE(ku_) \
     if constexpr (ku_ >= k - MMMS_GLU_MAX_DK && ku_ <= k + MMMS_GLU_MAX_DK) { \
         if (k_up == ku_) { \
-            mul_mat_ms_c_id_glu<k, ku_>(ctx, nwarps, bn, a); \
+            mul_mat_ms_c_id_glu<k, ku_>(ctx, nwarps, bn, tn, a); \
             return; \
         } \
     }
@@ -2432,19 +2498,132 @@ static void mul_mat_ms_c_id_glu_switch(ggml_backend_cuda_context & ctx, const in
     GGML_ABORT("fatal error");
 }
 
+// the shared memory of mmms_ids_sort for n_groups groups of n_expert experts with the largest scan chunk (4096 .. 256 pair ids)
+// that fits the device; false: it does not fit, or GGML_CUDA_MMMS_OLD_ID is set (the old ids helper runs per group instead)
+static bool mmms_sort_plan(const int id, const int n_groups, const int64_t n_expert, int & chunk, size_t & nbytes) {
+    if (mmms_old_id() || n_groups > MMMS_SORT_MAX_GROUPS) {
+        return false;
+    }
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+    for (chunk = MMMS_SORT_CHUNK; chunk >= 256; chunk /= 2) {
+        nbytes = ((size_t) (3 + n_groups)*n_expert + chunk)*sizeof(int);
+        if (nbytes <= smpbo) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// shared memory of the MUL_MAT_ID kernel with bn columns; the short-K kernel for K = ne00
+static size_t mmms_id_nbytes(const int bn) {
+    return (size_t) MMMS_NSTAGES*bn*MMMS_SROW*sizeof(half) + 2*bn*sizeof(int);
+}
+
+// the gate/up fusion of MUL_MAT_ID on this device: the sort fits and 2 blocks of the 8 warp kernel with 64 columns per SM
+// (as measured on the GB10)
+static bool mmms_id_glu_fits(const int id, const int n_groups, const int64_t n_expert) {
+    int chunk; size_t nbytes;
+    return mmms_sort_plan(id, n_groups, n_expert, chunk, nbytes) &&
+        mmms_occupancy_fits(id, mmms_id_nbytes(64), MMMS_ID_GLU_NW*WARP_SIZE, 2);
+}
+
 // the column tile width of the MUL_MAT_ID kernel for n_pairs over n_expert experts (GGML_CUDA_MMMS_ID_BN overrides). With f32 sums
 // (8 warps) twice the mean pairs per expert: the tiles start at an expert's first pair, the busy experts fit in one tile, and
 // the n tiles past the last pair are skipped (GB10, Qwen3.6-35B-A3B prompt of 512: 32 columns 2400 tok/s, 64: 2340, 16: 2130).
-static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const bool acc_f16) {
+// tuned: the 8 warp tile of the f32 sums, on mmms_tuned devices where it runs with the occupancy of the GB10 (2 blocks per SM up
+// to 64 columns, 1 with 128); else the tile widths of ms-frac-widths (and its 4 warps up to 32 columns).
+static bool mmms_id_tuned_fits(const int bn) {
+    const int id = ggml_cuda_get_device();
+    return mmms_tuned(id) && mmms_occupancy_fits(id, mmms_id_nbytes(bn), 8*WARP_SIZE, bn <= 64 ? 2 : 1);
+}
+
+static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const bool acc_f16, bool * tuned = nullptr) {
     static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
+    if (tuned) {
+        *tuned = false;
+    }
     if (bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128) {
+        if (tuned) {
+            *tuned = !acc_f16 && bn_env >= 32 && mmms_id_tuned_fits(bn_env);
+        }
         return bn_env;
     }
     const int64_t mean = (n_pairs + n_expert - 1)/n_expert;
     if (!acc_f16) {
-        return mean <= 16 ? 32 : mean <= 32 ? 64 : 128;
+        const int bn = mean <= 16 ? 32 : mean <= 32 ? 64 : 128;
+        if (mmms_id_tuned_fits(bn)) {
+            if (tuned) {
+                *tuned = true;
+            }
+            return bn;
+        }
     }
     return mean <= 16 ? 16 : mean <= 32 ? 32 : mean <= 64 ? 64 : 128;
+}
+
+// the ids path of ms-frac-widths: per group the generic ids helper (mmid.cu), column tiles of the mean pairs per expert, the
+// tile shapes of that engine. Where the sort does not fit the device, or with GGML_CUDA_MMMS_OLD_ID=1.
+static void ggml_cuda_mul_mat_ms_id_old(ggml_backend_cuda_context & ctx, const ggml_tensor * node, ggml_tensor * out,
+        const unsigned int group_mask, const half2 * y, const float * inv_scale, const int64_t n_expert) {
+    const ggml_tensor * src1 = node->src[1];
+    const ggml_tensor * ids  = node->src[2];
+    const ggml_tensor * map  = ggml_mul_mat_id_map(node);
+    const int n_groups = ggml_mul_mat_id_n_groups(node);
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t ne01    = node->src[0]->ne[1];
+    const int64_t ne00    = node->src[0]->ne[0];
+    const int64_t ne11    = src1->ne[1];
+    const int64_t ne12    = src1->ne[2];
+    const int     n_used  = ids->ne[0];
+    const int     n_pairs = ne12*n_used;
+    const bool    acc_f16 = mmms_use_f16_sums(ggml_cuda_get_device());
+    const int     bn      = mmms_id_bn(n_pairs, n_expert, /*old rule =*/ true);
+    const int     nwarps  = bn <= 32 ? 4 : 8;
+
+    int64_t ne02_max = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        ne02_max = std::max(ne02_max, ggml_mul_mat_id_group(node, g)->ne[2]);
+    }
+    const int ntj_max = (n_pairs + bn - 1)/bn + (int) ne02_max;
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_pairs);
+    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_pairs);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj_max);
+
+    for (int g = 0; g < n_groups; ++g) {
+        if (!((group_mask >> g) & 1)) {
+            continue;
+        }
+        const ggml_tensor * s0 = ggml_mul_mat_id_group(node, g);
+        GGML_ASSERT(s0->nb[0] == ggml_type_size(s0->type) && s0->ne[0] == ne00 && s0->ne[1] == ne01);
+        const int ntj = (n_pairs + bn - 1)/bn + (int) s0->ne[2];
+        CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+            (int) s0->ne[2], (int) ne12, n_used, (int) ne11, bn, (int) (ids->nb[1]/sizeof(int32_t)), (int) (src1->nb[2]/src1->nb[1]),
+            /*write_inverse =*/ false, stream, map ? (const int32_t *) map->data : nullptr, g);
+        CUDA_CHECK(cudaGetLastError());
+
+        mmms_args a = {};
+        a.x = (const char *) s0->data; a.y = y; a.inv_scale = inv_scale; a.dst = (float *) out->data; a.part = nullptr;
+        a.ne00 = ne00; a.ne01 = ne01; a.s01 = s0->nb[1]; a.s02 = s0->nb[2]; a.s03 = s0->nb[3];
+        a.ne1 = node->ne[1]; a.ne11_pad = ne11; a.ne12 = 1; a.ne13 = 1; a.r2 = 1; a.r3 = 1;
+        a.s1 = out->nb[1]/sizeof(float); a.s2 = out->nb[2]/sizeof(float); a.s3 = out->nb[3]/sizeof(float);
+        a.tile_spec = tile_spec.get(); a.ids_dst = ids_dst.get(); a.n_used = n_used; a.ne11_src = ne11;
+        a.ntiles_m = (ne01 + 16*nwarps - 1)/(16*nwarps);
+        a.ntiles_n = ntj;
+        a.ntiles   = a.ntiles_m*ntj;
+        switch (s0->type) {
+            case GGML_TYPE_MS_C1: mul_mat_ms_c_id_switch<1>(ctx, nwarps, bn, acc_f16, false, a); break;
+            case GGML_TYPE_MS_C2: mul_mat_ms_c_id_switch<2>(ctx, nwarps, bn, acc_f16, false, a); break;
+            case GGML_TYPE_MS_C3: mul_mat_ms_c_id_switch<3>(ctx, nwarps, bn, acc_f16, false, a); break;
+            case GGML_TYPE_MS_C4: mul_mat_ms_c_id_switch<4>(ctx, nwarps, bn, acc_f16, false, a); break;
+            case GGML_TYPE_MS_C5: mul_mat_ms_c_id_switch<5>(ctx, nwarps, bn, acc_f16, false, a); break;
+            case GGML_TYPE_MS_C6: mul_mat_ms_c_id_switch<6>(ctx, nwarps, bn, acc_f16, false, a); break;
+            default:
+                GGML_ABORT("fatal error");
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 // MUL_MAT_ID over the groups in group_mask (the groups of a node read the same y and the same sorted pairs): one sort, then one
@@ -2477,13 +2656,23 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
     GGML_ASSERT(ne1 == n_used && ne2 == ne12 && (ne11 == 1 || ne11 == n_used));
 
     const int64_t n_expert = map ? map->ne[0] : ne02;
-    const bool    acc_f16  = mmms_use_f16_sums(ggml_cuda_get_device());
-    const int     bn0      = mmms_id_bn(n_pairs, n_expert, acc_f16);
+    const int     id       = ggml_cuda_get_device();
+    const bool    acc_f16  = mmms_use_f16_sums(id);
+    const bool    tn       = mmms_tuned(id);
+    bool          tuned    = false;
+    const int     bn0      = mmms_id_bn(n_pairs, n_expert, acc_f16, &tuned);
     const int     bn       = node_up ? std::min(std::max(bn0, 32), 64) : bn0;
     static const int nw_env = getenv("GGML_CUDA_MMMS_ID_NW") ? atoi(getenv("GGML_CUDA_MMMS_ID_NW")) : 0;
-    const int     nwarps   = node_up ? MMMS_ID_GLU_NW : (nw_env == 4 || nw_env == 8) && (bn == 32 || bn == 64) ? nw_env :
-                             !acc_f16 && bn >= 32 ? 8 : bn <= 32 ? 4 : 8;
+    const bool    nw_valid = (nw_env == 8 && (bn == 32 || bn == 64)) || (nw_env == 4 && bn == 32); // GGML_CUDA_MMMS_ID_NW
+    const int     nwarps   = node_up ? MMMS_ID_GLU_NW : nw_valid ? nw_env : tuned ? 8 : bn <= 32 ? 4 : 8;
     GGML_ASSERT(node_up == nullptr || !acc_f16);
+
+    // the sort of all groups in one kernel where it fits the device (else the old path; never with node_up, see
+    // ggml_cuda_should_fuse_mul_mat_ms_id)
+    int    sort_chunk  = 0;
+    size_t sort_nbytes = 0;
+    const bool sort_ok = mmms_sort_plan(id, n_groups_a*n_groups_b, n_expert, sort_chunk, sort_nbytes);
+    GGML_ASSERT(sort_ok || node_up == nullptr);
 
     // y: the src1 columns in their own order (a pair reads the column of its token and slot), kept for the next MUL_MAT_ID of
     // this graph evaluation that reads src1 (gate and up); allocated before the index buffers, which are freed first
@@ -2512,6 +2701,11 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
         mmms_convert_y_cuda(src1, y, inv_scale, ne11, stream);
     }
 
+    if (!sort_ok) {
+        ggml_cuda_mul_mat_ms_id_old(ctx, node, out, group_mask, y, inv_scale, n_expert);
+        return;
+    }
+
     // the sorted pairs and the column tiles of each group
     mmms_sort_args sa = {};
     sa.n_groups   = n_groups_a*n_groups_b;
@@ -2535,18 +2729,17 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
             sa.tile_spec[g] = sa.ntj[g] > 0 ? tile_spec.get() + off : nullptr;
             off += sa.ntj[g];
         }
-        const size_t nbytes = ((size_t) (3 + sa.n_groups)*n_expert + MMMS_SORT_CHUNK)*sizeof(int);
-        const size_t smpbo  = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
-        GGML_ASSERT(nbytes <= smpbo);
-        CUDA_SET_SHARED_MEMORY_LIMIT(mmms_ids_sort, smpbo);
+        CUDA_SET_SHARED_MEMORY_LIMIT(mmms_ids_sort, ggml_cuda_info().devices[id].smpbo);
         const int nblocks = (int) ((n_expert + MMMS_SORT_NT/WARP_SIZE - 1)/(MMMS_SORT_NT/WARP_SIZE));
-        mmms_ids_sort<<<nblocks, MMMS_SORT_NT, nbytes, stream>>>((const int32_t *) ids->data,
+        mmms_ids_sort<<<nblocks, MMMS_SORT_NT, sort_nbytes, stream>>>((const int32_t *) ids->data,
             map ? (const int32_t *) map->data : nullptr, map_up ? (const int32_t *) map_up->data : nullptr, ids_dst.get(), sa,
-            (int) ne12, n_used, (int) (ids->nb[1]/sizeof(int32_t)), (int) n_expert, bn);
+            (int) ne12, n_used, (int) (ids->nb[1]/sizeof(int32_t)), (int) n_expert, bn, sort_chunk);
         CUDA_CHECK(cudaGetLastError());
     }
 
     static const bool no_ys = getenv("GGML_CUDA_MMMS_NO_YS") != nullptr;
+    const bool ys_ok = tn && !acc_f16 && !no_ys && ne00 <= MMMS_YS_MAX_K && bn == 32 && nwarps == 8 &&
+        mmms_occupancy_fits(id, mmms_ys_nbytes_shared<32>(ne00), 8*WARP_SIZE, 2);
     // accuracy emulation (GGML_CUDA_MMMS_EMU_A8): the y of the rounded activations for the groups it applies to
     ggml_cuda_pool_alloc<char> y_emu(ctx.pool());
     for (int ga = 0; ga < n_groups_a; ++ga) {
@@ -2586,16 +2779,16 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
             if (su) {
                 const int k_up = mmms_type_bits(su->type);
                 switch (s0->type) {
-                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_glu_switch<1>(ctx, nwarps, bn, k_up, a); break;
-                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_glu_switch<2>(ctx, nwarps, bn, k_up, a); break;
-                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_glu_switch<3>(ctx, nwarps, bn, k_up, a); break;
-                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_glu_switch<4>(ctx, nwarps, bn, k_up, a); break;
-                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_glu_switch<5>(ctx, nwarps, bn, k_up, a); break;
-                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_glu_switch<6>(ctx, nwarps, bn, k_up, a); break;
+                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_glu_switch<1>(ctx, nwarps, bn, tn, k_up, a); break;
+                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_glu_switch<2>(ctx, nwarps, bn, tn, k_up, a); break;
+                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_glu_switch<3>(ctx, nwarps, bn, tn, k_up, a); break;
+                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_glu_switch<4>(ctx, nwarps, bn, tn, k_up, a); break;
+                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_glu_switch<5>(ctx, nwarps, bn, tn, k_up, a); break;
+                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_glu_switch<6>(ctx, nwarps, bn, tn, k_up, a); break;
                     default:
                         GGML_ABORT("fatal error");
                 }
-            } else if (!acc_f16 && ne00 <= MMMS_YS_MAX_K && bn == 32 && nwarps == 8 && !no_ys) {
+            } else if (ys_ok) {
                 // short K (expert down): y of the tile in smem for 4 row tiles per block
                 switch (s0->type) {
                     case GGML_TYPE_MS_C1: mul_mat_ms_c_id_ys_launch<1, 8, 32, 4>(ctx, a); break;
@@ -2609,12 +2802,12 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
                 }
             } else {
                 switch (s0->type) {
-                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_switch<1>(ctx, nwarps, bn, acc_f16, a); break;
-                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_switch<2>(ctx, nwarps, bn, acc_f16, a); break;
-                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_switch<3>(ctx, nwarps, bn, acc_f16, a); break;
-                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_switch<4>(ctx, nwarps, bn, acc_f16, a); break;
-                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_switch<5>(ctx, nwarps, bn, acc_f16, a); break;
-                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_switch<6>(ctx, nwarps, bn, acc_f16, a); break;
+                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_switch<1>(ctx, nwarps, bn, acc_f16, tn, a); break;
+                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_switch<2>(ctx, nwarps, bn, acc_f16, tn, a); break;
+                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_switch<3>(ctx, nwarps, bn, acc_f16, tn, a); break;
+                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_switch<4>(ctx, nwarps, bn, acc_f16, tn, a); break;
+                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_switch<5>(ctx, nwarps, bn, acc_f16, tn, a); break;
+                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_switch<6>(ctx, nwarps, bn, acc_f16, tn, a); break;
                     default:
                         GGML_ABORT("fatal error");
                 }
@@ -2674,8 +2867,10 @@ bool ggml_cuda_should_fuse_mul_mat_ms_id(const ggml_tensor * up, const ggml_tens
     if (dbg) {
         fprintf(stderr, "mmms id glu: groups check %d\n", ngroups);
     }
-    return ngroups <= MMMS_SORT_MAX_GROUPS && ((size_t) (3 + ngroups)*ggml_mul_mat_id_n_expert(gate) + MMMS_SORT_CHUNK)*sizeof(int) <=
-        ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+    if (!mmms_id_glu_fits(ggml_cuda_get_device(), ngroups, ggml_mul_mat_id_n_expert(gate))) {
+        MMMS_FUSE_NO("sort or fused kernel do not fit this device");
+    }
+    return true;
 }
 #undef MMMS_FUSE_NO
 

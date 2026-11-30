@@ -13065,6 +13065,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 64, 33, 1536, 80));
     }
 
+    // MS_C MUL_MAT_ID edge cases: batches between the mat-vec and 16, one expert with all pairs, every expert with every token,
+    // mostly empty experts; gate + up + GLU with row and column tails, GEGLU, a src1 column per used expert
+    for (ggml_type type_a : ms_c_types) {
+        for (int n : {10, 13, 15}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+        for (bool b : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 1, 1, b, 200, 300, 1024));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, b, 72, 100, 512));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 2, false, 64, 40, 512));
+        for (int n : {13, 100, 300}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, n, 200, 1024,
+                true, 16, 4, true, false, true, false, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_GEGLU, 64, 512, 512,
+            true, 8, 2, false, false, true, false, {1, 1}));
+    }
+    // so many experts that the sort scans the pairs in smaller chunks (6144), or does not fit and the old ids helper runs (8192)
+    for (int n_mats : {6144, 8192}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MS_C4, GGML_TYPE_F32, n_mats, 2, false, 16, 20, 512));
+    }
+
     // MS expert groups at the shapes of Qwen3.6-35B-A3B: gate/up and down, 2 groups of one width (the results of one tensor),
     // 2 and 3 groups of different widths; gate + up + SWIGLU with one map (fused mat-vec), with two maps, with a shared expert
     {
