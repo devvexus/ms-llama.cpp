@@ -1233,7 +1233,7 @@ static constexpr size_t mmms_ys_nbytes_shared(const int ne00) {
     return (size_t) bn*(ne00 + 8)*sizeof(half) + 2*bn*sizeof(int);
 }
 
-template <int k, int nwarps, int bn, int nrt>
+template <int k, int nwarps, int bn, int nrt, bool acc_f16>
 static __global__ void __launch_bounds__(nwarps*WARP_SIZE, 2)
 mul_mat_ms_c_id_ys(const mmms_args a) {
 #if defined(TURING_MMA_AVAILABLE)
@@ -1347,6 +1347,8 @@ mul_mat_ms_c_id_ys(const mmms_args a) {
 
         const unsigned int ty = ty0 + kc*MMMS_BK*sizeof(half);
 
+        // f16 sums: per chunk, added to the f32 sums after it (as in mul_mat_ms_c_body)
+        [[maybe_unused]] uint32_t hacc[ntn][2];
         static_for<0, MMMS_BK/16>([&](auto s_) {
             constexpr int s = decltype(s_)::value;
             uint32_t a0, a1, a2, a3;
@@ -1365,10 +1367,28 @@ mul_mat_ms_c_id_ys(const mmms_args a) {
                     : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(addr));
 #pragma unroll
                 for (int jj = 0; jj < 2; ++jj) {
-                    mmms_mma_f32(acc[j + jj], a0, a1, a2, a3, b[2*jj + 0], b[2*jj + 1]);
+                    if constexpr (acc_f16) {
+                        mmms_mma_f16<s == 0>(hacc[j + jj][0], hacc[j + jj][1], a0, a1, a2, a3, b[2*jj + 0], b[2*jj + 1]);
+                    } else {
+                        mmms_mma_f32(acc[j + jj], a0, a1, a2, a3, b[2*jj + 0], b[2*jj + 1]);
+                    }
                 }
             }
         });
+        if constexpr (acc_f16) {
+#pragma unroll
+            for (int j = 0; j < ntn; ++j) {
+                if (8*j >= ncols_act) {
+                    break;
+                }
+                const float2 lo = __half22float2(*(const half2 *) &hacc[j][0]);
+                const float2 hi = __half22float2(*(const half2 *) &hacc[j][1]);
+                acc[j][0] += lo.x;
+                acc[j][1] += lo.y;
+                acc[j][2] += hi.x;
+                acc[j][3] += hi.y;
+            }
+        }
 
         if (kc == nchunks - 1) {
             // row tile done: write its dst values, start the next sums
@@ -1394,14 +1414,23 @@ mul_mat_ms_c_id_ys(const mmms_args a) {
 #endif // defined(TURING_MMA_AVAILABLE)
 }
 
-template <int k, int nwarps, int bn, int nrt>
-static void mul_mat_ms_c_id_ys_launch(ggml_backend_cuda_context & ctx, mmms_args a) {
+template <int k, int nwarps, int bn, int nrt, bool acc_f16>
+static void mul_mat_ms_c_id_ys_launch_t(ggml_backend_cuda_context & ctx, mmms_args a) {
     const size_t nbytes_shared = mmms_ys_nbytes_shared<bn>(a.ne00);
-    auto kernel = mul_mat_ms_c_id_ys<k, nwarps, bn, nrt>;
+    auto kernel = mul_mat_ms_c_id_ys<k, nwarps, bn, nrt, acc_f16>;
     const int id = ggml_cuda_get_device();
     CUDA_SET_SHARED_MEMORY_LIMIT(kernel, ggml_cuda_info().devices[id].smpbo);
     const int nrg = (a.ntiles_m + nrt - 1)/nrt;
     kernel<<<a.ntiles_n*nrg, dim3(WARP_SIZE, nwarps, 1), nbytes_shared, ctx.stream()>>>(a);
+}
+
+template <int k, int nwarps, int bn, int nrt>
+static void mul_mat_ms_c_id_ys_launch(ggml_backend_cuda_context & ctx, const bool acc_f16, mmms_args a) {
+    if (acc_f16) {
+        mul_mat_ms_c_id_ys_launch_t<k, nwarps, bn, nrt, true>(ctx, a);
+    } else {
+        mul_mat_ms_c_id_ys_launch_t<k, nwarps, bn, nrt, false>(ctx, a);
+    }
 }
 
 // ---- FP8 (E4M3) tensor core path for dense MS prompt matmuls (opt-in: GGML_CUDA_MMMS_FP8=1, LOSSY) ----
@@ -2468,12 +2497,19 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ map
     }
 }
 
-// gate/up fusion of MUL_MAT_ID (f32 sums): 8 warps (4 on 64 gate rows, 4 on the same up rows), 32 or 64 column tiles
+// gate/up fusion of MUL_MAT_ID: 8 warps (4 on 64 gate rows, 4 on the same up rows), 32 or 64 column tiles
 #define MMMS_ID_GLU_NW 8
 
 template <int k, int k_up>
-static void mul_mat_ms_c_id_glu(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool tn, const mmms_args & a) {
+static void mul_mat_ms_c_id_glu(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool tn, const bool acc_f16,
+        const mmms_args & a) {
     GGML_ASSERT(nwarps == MMMS_ID_GLU_NW && (bn == 32 || bn == 64));
+    if (acc_f16) {
+        // f16 sums (GeForce, TITAN): the constants of ms-frac-widths on every device
+        if (bn == 32) { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 32, true, true, k_up, true, false>(ctx, a, /*stream_k =*/ false); }
+        else          { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 64, true, true, k_up, true, false>(ctx, a, /*stream_k =*/ false); }
+        return;
+    }
     if (bn == 32) {
         if (tn) { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 32, false, true, k_up, true, true >(ctx, a, /*stream_k =*/ false); }
         else    { mul_mat_ms_c_launch<k, MMMS_ID_GLU_NW, 32, false, true, k_up, true, false>(ctx, a, /*stream_k =*/ false); }
@@ -2484,12 +2520,12 @@ static void mul_mat_ms_c_id_glu(ggml_backend_cuda_context & ctx, const int nwarp
 }
 
 template <int k>
-static void mul_mat_ms_c_id_glu_switch(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool tn, const int k_up,
-        const mmms_args & a) {
+static void mul_mat_ms_c_id_glu_switch(ggml_backend_cuda_context & ctx, const int nwarps, const int bn, const bool tn, const bool acc_f16,
+        const int k_up, const mmms_args & a) {
 #define MMMS_ID_GLU_CASE(ku_) \
     if constexpr (ku_ >= k - MMMS_GLU_MAX_DK && ku_ <= k + MMMS_GLU_MAX_DK) { \
         if (k_up == ku_) { \
-            mul_mat_ms_c_id_glu<k, ku_>(ctx, nwarps, bn, tn, a); \
+            mul_mat_ms_c_id_glu<k, ku_>(ctx, nwarps, bn, tn, acc_f16, a); \
             return; \
         } \
     }
@@ -2537,19 +2573,24 @@ static bool mmms_id_tuned_fits(const int bn) {
     return mmms_tuned(id) && mmms_occupancy_fits(id, mmms_id_nbytes(bn), 8*WARP_SIZE, bn <= 64 ? 2 : 1);
 }
 
-static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const bool acc_f16, bool * tuned = nullptr) {
+#ifndef MMMS_F16_TUNED_TILE
+#define MMMS_F16_TUNED_TILE 1 // f16 sums on tuned devices: the tuned tile rule too (measured with GGML_CUDA_MMMS_ACC=f16)
+#endif
+
+// allow_tuned: the tuned rule may apply (else the rule of ms-frac-widths)
+static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const bool allow_tuned, bool * tuned = nullptr) {
     static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
     if (tuned) {
         *tuned = false;
     }
     if (bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128) {
         if (tuned) {
-            *tuned = !acc_f16 && bn_env >= 32 && mmms_id_tuned_fits(bn_env);
+            *tuned = allow_tuned && bn_env >= 32 && mmms_id_tuned_fits(bn_env);
         }
         return bn_env;
     }
     const int64_t mean = (n_pairs + n_expert - 1)/n_expert;
-    if (!acc_f16) {
+    if (allow_tuned) {
         const int bn = mean <= 16 ? 32 : mean <= 32 ? 64 : 128;
         if (mmms_id_tuned_fits(bn)) {
             if (tuned) {
@@ -2578,7 +2619,7 @@ static void ggml_cuda_mul_mat_ms_id_old(ggml_backend_cuda_context & ctx, const g
     const int     n_used  = ids->ne[0];
     const int     n_pairs = ne12*n_used;
     const bool    acc_f16 = mmms_use_f16_sums(ggml_cuda_get_device());
-    const int     bn      = mmms_id_bn(n_pairs, n_expert, /*old rule =*/ true);
+    const int     bn      = mmms_id_bn(n_pairs, n_expert, /*allow_tuned =*/ false);
     const int     nwarps  = bn <= 32 ? 4 : 8;
 
     int64_t ne02_max = 0;
@@ -2660,12 +2701,11 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
     const bool    acc_f16  = mmms_use_f16_sums(id);
     const bool    tn       = mmms_tuned(id);
     bool          tuned    = false;
-    const int     bn0      = mmms_id_bn(n_pairs, n_expert, acc_f16, &tuned);
+    const int     bn0      = mmms_id_bn(n_pairs, n_expert, !acc_f16 || MMMS_F16_TUNED_TILE, &tuned);
     const int     bn       = node_up ? std::min(std::max(bn0, 32), 64) : bn0;
     static const int nw_env = getenv("GGML_CUDA_MMMS_ID_NW") ? atoi(getenv("GGML_CUDA_MMMS_ID_NW")) : 0;
     const bool    nw_valid = (nw_env == 8 && (bn == 32 || bn == 64)) || (nw_env == 4 && bn == 32); // GGML_CUDA_MMMS_ID_NW
     const int     nwarps   = node_up ? MMMS_ID_GLU_NW : nw_valid ? nw_env : tuned ? 8 : bn <= 32 ? 4 : 8;
-    GGML_ASSERT(node_up == nullptr || !acc_f16);
 
     // the sort of all groups in one kernel where it fits the device (else the old path; never with node_up, see
     // ggml_cuda_should_fuse_mul_mat_ms_id)
@@ -2738,7 +2778,7 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
     }
 
     static const bool no_ys = getenv("GGML_CUDA_MMMS_NO_YS") != nullptr;
-    const bool ys_ok = tn && !acc_f16 && !no_ys && ne00 <= MMMS_YS_MAX_K && bn == 32 && nwarps == 8 &&
+    const bool ys_ok = tn && !no_ys && ne00 <= MMMS_YS_MAX_K && bn == 32 && nwarps == 8 &&
         mmms_occupancy_fits(id, mmms_ys_nbytes_shared<32>(ne00), 8*WARP_SIZE, 2);
     // accuracy emulation (GGML_CUDA_MMMS_EMU_A8): the y of the rounded activations for the groups it applies to
     ggml_cuda_pool_alloc<char> y_emu(ctx.pool());
@@ -2779,24 +2819,24 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
             if (su) {
                 const int k_up = mmms_type_bits(su->type);
                 switch (s0->type) {
-                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_glu_switch<1>(ctx, nwarps, bn, tn, k_up, a); break;
-                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_glu_switch<2>(ctx, nwarps, bn, tn, k_up, a); break;
-                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_glu_switch<3>(ctx, nwarps, bn, tn, k_up, a); break;
-                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_glu_switch<4>(ctx, nwarps, bn, tn, k_up, a); break;
-                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_glu_switch<5>(ctx, nwarps, bn, tn, k_up, a); break;
-                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_glu_switch<6>(ctx, nwarps, bn, tn, k_up, a); break;
+                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_glu_switch<1>(ctx, nwarps, bn, tn, acc_f16, k_up, a); break;
+                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_glu_switch<2>(ctx, nwarps, bn, tn, acc_f16, k_up, a); break;
+                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_glu_switch<3>(ctx, nwarps, bn, tn, acc_f16, k_up, a); break;
+                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_glu_switch<4>(ctx, nwarps, bn, tn, acc_f16, k_up, a); break;
+                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_glu_switch<5>(ctx, nwarps, bn, tn, acc_f16, k_up, a); break;
+                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_glu_switch<6>(ctx, nwarps, bn, tn, acc_f16, k_up, a); break;
                     default:
                         GGML_ABORT("fatal error");
                 }
             } else if (ys_ok) {
                 // short K (expert down): y of the tile in smem for 4 row tiles per block
                 switch (s0->type) {
-                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_ys_launch<1, 8, 32, 4>(ctx, a); break;
-                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_ys_launch<2, 8, 32, 4>(ctx, a); break;
-                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_ys_launch<3, 8, 32, 4>(ctx, a); break;
-                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_ys_launch<4, 8, 32, 4>(ctx, a); break;
-                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_ys_launch<5, 8, 32, 4>(ctx, a); break;
-                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_ys_launch<6, 8, 32, 4>(ctx, a); break;
+                    case GGML_TYPE_MS_C1: mul_mat_ms_c_id_ys_launch<1, 8, 32, 4>(ctx, acc_f16, a); break;
+                    case GGML_TYPE_MS_C2: mul_mat_ms_c_id_ys_launch<2, 8, 32, 4>(ctx, acc_f16, a); break;
+                    case GGML_TYPE_MS_C3: mul_mat_ms_c_id_ys_launch<3, 8, 32, 4>(ctx, acc_f16, a); break;
+                    case GGML_TYPE_MS_C4: mul_mat_ms_c_id_ys_launch<4, 8, 32, 4>(ctx, acc_f16, a); break;
+                    case GGML_TYPE_MS_C5: mul_mat_ms_c_id_ys_launch<5, 8, 32, 4>(ctx, acc_f16, a); break;
+                    case GGML_TYPE_MS_C6: mul_mat_ms_c_id_ys_launch<6, 8, 32, 4>(ctx, acc_f16, a); break;
                     default:
                         GGML_ABORT("fatal error");
                 }
@@ -2822,7 +2862,7 @@ void ggml_cuda_mul_mat_ms_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 }
 
 // gate and up MUL_MAT_ID of MS_C expert groups (any grouping each) on the same src1 and ids, followed by SWIGLU/GEGLU, in one
-// kernel per (gate group, up group) that writes the glu; prompt batches on devices with f32 sums
+// kernel per (gate group, up group) that writes the glu; prompt batches, f32 or f16 sums
 bool ggml_cuda_should_fuse_mul_mat_ms_id(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int cc) {
     if (up->op != GGML_OP_MUL_MAT_ID || gate->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
         return false;
@@ -2830,8 +2870,8 @@ bool ggml_cuda_should_fuse_mul_mat_ms_id(const ggml_tensor * up, const ggml_tens
     static const bool disabled = getenv("GGML_CUDA_MMMS_NO_ID_GLU") != nullptr;
     static const bool dbg = getenv("GGML_CUDA_MMMS_DEBUG") != nullptr;
 #define MMMS_FUSE_NO(r) do { if (dbg) { fprintf(stderr, "mmms id glu: no (%s): %s %s %s\n", r, gate->name, up->name, glu->name); } return false; } while (0)
-    if (disabled || mmms_use_f16_sums(ggml_cuda_get_device())) {
-        MMMS_FUSE_NO("disabled or f16 sums");
+    if (disabled) {
+        MMMS_FUSE_NO("disabled");
     }
     const ggml_tensor * src1 = up->src[1];
     const ggml_tensor * ids  = up->src[2];
