@@ -818,6 +818,16 @@ struct llama_emb_split {
     ggml_tensor * out_ord = nullptr;
 };
 
+// MoE expert tensor stored as groups of one MS width each (FRAC_WIDTHS_SPEC.md): group 0 is the tensor of the layer
+// (blk.N.K.weight, fewer than n_expert experts), group g > 0 is blk.N.K.<g>.weight; see ggml_mul_mat_id_groups
+#define LLAMA_MS_EXPERT_GROUPS_KEY "msffn.expert_groups"
+
+struct llama_ms_expert_groups {
+    std::vector<ggml_tensor *> as;            // the groups
+    std::vector<int32_t>       map;           // [n_expert]: (g << 16) | index of the expert in as[g]
+    ggml_tensor *              map_t = nullptr; // map on the buffer type of as[0], made in load_tensors_ms_expert_groups
+};
+
 struct llama_rope_params {
     int32_t n_rot      = 0; // 0 if the layer has no RoPE
     int32_t n_offs     = 0; // first rotated dim in a cached K head
@@ -850,6 +860,9 @@ struct llama_model {
     llama_hadamard hdmd;
 
     llama_emb_split emb_split;
+
+    // group 0 tensor -> its expert groups
+    std::unordered_map<const ggml_tensor *, llama_ms_expert_groups> ms_expert_groups;
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;
@@ -1158,6 +1171,19 @@ struct llama_model_base : public llama_model {
 
     // helper: make the index tensors of a split token embedding, the low output table gets the transform of the high one
     void load_tensors_emb_split();
+
+    // helper: create a MoE expert tensor stored in expert groups (msffn.expert_groups.<name> in the GGUF), returns group 0
+    ggml_tensor * create_tensor_ms_expert_groups(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne,
+            int flags, const std::vector<int32_t> & group_of);
+
+    // create_tensor without expert groups
+    ggml_tensor * create_tensor_plain(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // the tensors whose expert map was read
+    std::unordered_set<std::string> ms_expert_groups_seen;
+
+    // helper: check the expert groups after loading and make their map tensors
+    void load_tensors_ms_expert_groups(llama_model_loader & ml);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

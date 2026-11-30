@@ -2171,6 +2171,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ml.no_alloc) {
         // the graph of the memory-fit pass reads the index tensors
         load_tensors_emb_split();
+        load_tensors_ms_expert_groups(ml);
         return true;
     }
 
@@ -2201,6 +2202,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
     load_tensors_emb_split();
+    load_tensors_ms_expert_groups(ml);
 
     return true;
 }
@@ -2604,6 +2606,103 @@ void llama_model_base::load_tensors_hadamard() {
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
 }
 
+// MS expert groups: every expert map belongs to a grouped tensor of the model, the groups of a tensor share one buffer type,
+// and each distinct map gets one I32 tensor per buffer type (a fused gate/up matmul needs the same map tensor)
+void llama_model_base::load_tensors_ms_expert_groups(llama_model_loader & ml) {
+    if (const gguf_context * meta = ml.metadata) {
+        const std::string prefix = LLAMA_MS_EXPERT_GROUPS_KEY ".";
+        for (int64_t i = 0; i < gguf_get_n_kv(meta); ++i) {
+            const std::string key = gguf_get_key(meta, i);
+            if (key.compare(0, prefix.size(), prefix) == 0 && !ms_expert_groups_seen.count(key.substr(prefix.size()))) {
+                throw std::runtime_error(format("%s: %s does not name a MoE expert tensor (ffn_gate_exps, ffn_up_exps, ffn_down_exps) of this model",
+                    LLAMA_MS_EXPERT_GROUPS_KEY, key.c_str()));
+            }
+        }
+    }
+    if (ms_expert_groups.empty()) {
+        return;
+    }
+
+    std::map<std::pair<std::vector<int32_t>, ggml_backend_buffer_type_t>, ggml_tensor *> map_tensors;
+    std::map<std::string, int> n_by_types;
+
+    // in tensor order, so that the map tensors are made in the same order on every load
+    std::vector<std::pair<std::string, llama_ms_expert_groups *>> sorted;
+    for (auto & [w, eg] : ms_expert_groups) {
+        sorted.emplace_back(w->name, &eg);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    for (auto & [name, egp] : sorted) {
+        llama_ms_expert_groups & eg = *egp;
+        if (eg.as[0]->buffer == nullptr) {
+            throw std::runtime_error(format("%s: %s has no buffer", LLAMA_MS_EXPERT_GROUPS_KEY, name.c_str()));
+        }
+        const ggml_backend_buffer_type_t buft0 = ggml_backend_buffer_get_type(eg.as[0]->buffer);
+        std::string types;
+        for (size_t g = 0; g < eg.as.size(); ++g) {
+            if (eg.as[g]->buffer == nullptr || ggml_backend_buffer_get_type(eg.as[g]->buffer) != buft0) {
+                throw std::runtime_error(format("%s: the groups of %s are on different buffer types (%s and %s), "
+                    "a tensor override must match all of them", LLAMA_MS_EXPERT_GROUPS_KEY, name.c_str(), ggml_backend_buft_name(buft0),
+                    eg.as[g]->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(eg.as[g]->buffer)) : "none"));
+            }
+            types += (g ? "+" : "") + std::string(ggml_type_name(eg.as[g]->type));
+        }
+        n_by_types[types]++;
+
+        ggml_backend_buffer_type_t buft = buft0;
+        // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        const auto key = std::make_pair(eg.map, buft);
+        auto it = map_tensors.find(key);
+        if (it == map_tensors.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr ctx { ggml_init(params) };
+            if (!ctx) {
+                throw std::runtime_error("failed to create MS expert map context");
+            }
+            ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, (int64_t) eg.map.size());
+            ggml_format_name(t, "ms_expert_map.%zu", map_tensors.size());
+
+            ggml_backend_buffer_ptr buffer;
+            if (ml.no_alloc) {
+                buffer.reset(ggml_backend_buft_alloc_buffer(buft, 0)); // dummy buffer, as for the weights
+                t->buffer = buffer.get();
+            } else {
+                buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+            }
+            if (!buffer) {
+                throw std::runtime_error(format("unable to allocate %s MS expert map buffer", ggml_backend_buft_name(buft)));
+            }
+            ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (!ml.no_alloc) {
+                ggml_backend_tensor_set(t, eg.map.data(), 0, ggml_nbytes(t));
+            }
+
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.emplace_back(std::move(buffer));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+            it = map_tensors.emplace(key, t).first;
+        }
+        eg.map_t = it->second;
+    }
+
+    std::string summary;
+    for (const auto & [types, n] : n_by_types) {
+        summary += format("%s%d x %s", summary.empty() ? "" : ", ", n, types.c_str());
+    }
+    LLAMA_LOG_INFO("%s: %zu MoE expert tensors in MS expert groups (%s), %zu expert maps\n", __func__,
+        ms_expert_groups.size(), summary.c_str(), map_tensors.size());
+}
+
 // the lookup tables go on the buffer type of the tables they index, the logit permutation on the buffer type of the output
 // a split table always has a split head (its tied output), an untied output can split only its head (output + output_lo)
 void llama_model_base::load_tensors_emb_split() {
@@ -2753,7 +2852,130 @@ void llama_model_base::load_tensors_emb_split() {
     }
 }
 
+// the expert map of a MoE expert tensor stored in MS expert groups (FRAC_WIDTHS_SPEC.md): false if the tensor has none
+static bool llama_ms_expert_groups_read(const gguf_context * meta, const std::string & name, std::vector<int32_t> & group_of) {
+    if (meta == nullptr) {
+        return false;
+    }
+    const std::string key = LLAMA_MS_EXPERT_GROUPS_KEY "." + name;
+    const int64_t kv = gguf_find_key(meta, key.c_str());
+    if (kv < 0) {
+        return false;
+    }
+    const int64_t kv_ver = gguf_find_key(meta, LLAMA_MS_EXPERT_GROUPS_KEY);
+    uint32_t version = 0;
+    if (kv_ver >= 0 && gguf_get_kv_type(meta, kv_ver) == GGUF_TYPE_UINT32) {
+        version = gguf_get_val_u32(meta, kv_ver);
+    } else if (kv_ver >= 0 && gguf_get_kv_type(meta, kv_ver) == GGUF_TYPE_INT32) {
+        version = (uint32_t) gguf_get_val_i32(meta, kv_ver);
+    }
+    if (version != 1) {
+        throw std::runtime_error(format("%s needs %s = 1 (MS expert groups format version), got %s", key.c_str(), LLAMA_MS_EXPERT_GROUPS_KEY,
+            kv_ver < 0 ? "no key" : std::to_string(version).c_str()));
+    }
+    if (gguf_get_kv_type(meta, kv) != GGUF_TYPE_ARRAY) {
+        throw std::runtime_error(format("%s is not an array", key.c_str()));
+    }
+    const size_t n    = gguf_get_arr_n(meta, kv);
+    const auto   type = gguf_get_arr_type(meta, kv);
+    const void * data = n > 0 ? gguf_get_arr_data(meta, kv) : nullptr;
+    group_of.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        switch (type) {
+            case GGUF_TYPE_UINT8:  group_of[i] = ((const uint8_t  *) data)[i]; break;
+            case GGUF_TYPE_INT8:   group_of[i] = ((const int8_t   *) data)[i]; break;
+            case GGUF_TYPE_UINT16: group_of[i] = ((const uint16_t *) data)[i]; break;
+            case GGUF_TYPE_INT16:  group_of[i] = ((const int16_t  *) data)[i]; break;
+            case GGUF_TYPE_UINT32: group_of[i] = (int32_t) std::min<uint32_t>(((const uint32_t *) data)[i], INT32_MAX); break;
+            case GGUF_TYPE_INT32:  group_of[i] = ((const int32_t  *) data)[i]; break;
+            default:
+                throw std::runtime_error(format("%s: the expert map must be an integer array", key.c_str()));
+        }
+    }
+    return true;
+}
+
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    // MoE expert tensors stored in MS expert groups
+    if ((tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) &&
+            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && ne.size() == 3) {
+        std::vector<int32_t> group_of;
+        if (llama_ms_expert_groups_read(ml.metadata, tn.str(), group_of)) {
+            ms_expert_groups_seen.insert(tn.str());
+            return create_tensor_ms_expert_groups(ml, tn, ne, flags, group_of);
+        }
+    }
+    return create_tensor_plain(ml, tn, ne, flags);
+}
+
+ggml_tensor * llama_model_base::create_tensor_ms_expert_groups(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne,
+        int flags, const std::vector<int32_t> & group_of) {
+    const std::string name     = tn.str();
+    const int64_t     n_expert = ne.begin()[2];
+    if ((int64_t) group_of.size() != n_expert) {
+        throw std::runtime_error(format("%s: the expert map of %s has %zu entries, expected %lld (one per expert)",
+            LLAMA_MS_EXPERT_GROUPS_KEY, name.c_str(), group_of.size(), (long long) n_expert));
+    }
+    int n_groups = 0;
+    for (const int32_t g : group_of) {
+        if (g < 0 || g >= GGML_MUL_MAT_ID_MAX_GROUPS) {
+            throw std::runtime_error(format("%s: the expert map of %s has group %d, the groups are 0 .. %d",
+                LLAMA_MS_EXPERT_GROUPS_KEY, name.c_str(), g, GGML_MUL_MAT_ID_MAX_GROUPS - 1));
+        }
+        n_groups = std::max(n_groups, g + 1);
+    }
+    // the experts of a group in ascending order
+    std::vector<int64_t> n_in_group(n_groups, 0);
+    std::vector<int32_t> map(n_expert);
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const int32_t g = group_of[e];
+        if (n_in_group[g] > 0xFFFF) {
+            throw std::runtime_error(format("%s: too many experts in a group of %s", LLAMA_MS_EXPERT_GROUPS_KEY, name.c_str()));
+        }
+        map[e] = (g << 16) | (int32_t) n_in_group[g]++;
+    }
+    for (int g = 0; g < n_groups; ++g) {
+        if (n_in_group[g] == 0) {
+            throw std::runtime_error(format("%s: group %d of %s has no expert", LLAMA_MS_EXPERT_GROUPS_KEY, g, name.c_str()));
+        }
+    }
+    if (n_groups == 1) {
+        return create_tensor_plain(ml, tn, ne, flags);
+    }
+    if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::runtime_error(format("%s: %s has expert groups, which split mode tensor does not support", LLAMA_MS_EXPERT_GROUPS_KEY, name.c_str()));
+    }
+
+    static const char * group_suffix[GGML_MUL_MAT_ID_MAX_GROUPS] = { "weight", "1.weight", "2.weight", "3.weight", "4.weight", "5.weight" };
+
+    llama_ms_expert_groups eg;
+    for (int g = 0; g < n_groups; ++g) {
+        const LLM_TN_IMPL tn_g(tn.arch, tn.tensor, group_suffix[g], tn.bid, tn.xid);
+        // the rotation of the base name applies to all groups
+        if (g > 0 && (hdmd.weight_blocks.count(tn_g.str()) || hdmd.inverse_blocks.count(tn_g.str()) || hdmd.sign_ids.count(tn_g.str()))) {
+            throw std::runtime_error(format("%s: %s must not be in prism.hadamard (the rotation of %s applies to all its groups)",
+                LLAMA_MS_EXPERT_GROUPS_KEY, tn_g.str().c_str(), name.c_str()));
+        }
+        ggml_tensor * t = create_tensor_plain(ml, tn_g, { ne.begin()[0], ne.begin()[1], n_in_group[g] }, flags);
+        if (t != nullptr && (t->type < GGML_TYPE_MS_C1 || t->type > GGML_TYPE_MS_C6)) {
+            throw std::runtime_error(format("%s: tensor %s is %s, the groups of an expert tensor must be MS_C1 .. MS_C6",
+                LLAMA_MS_EXPERT_GROUPS_KEY, tn_g.str().c_str(), ggml_type_name(t->type)));
+        }
+        if (g > 0 && (t == nullptr) != (eg.as[0] == nullptr)) {
+            throw std::runtime_error(format("%s: the groups of %s are only partly in the model", LLAMA_MS_EXPERT_GROUPS_KEY, name.c_str()));
+        }
+        eg.as.push_back(t);
+    }
+    ggml_tensor * t0 = eg.as[0];
+    if (t0 == nullptr) {
+        return nullptr; // not loaded (e.g. a skipped MTP layer)
+    }
+    eg.map = std::move(map);
+    ms_expert_groups.emplace(t0, std::move(eg));
+    return t0;
+}
+
+ggml_tensor * llama_model_base::create_tensor_plain(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output

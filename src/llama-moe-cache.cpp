@@ -425,6 +425,10 @@ struct llama_moe_cache::impl {
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
                 continue;
             }
+            // the cache copies experts by index from one tensor: not for MS expert groups
+            if (std::any_of(experts.begin(), experts.end(), [&](const ggml_tensor * t) { return model.ms_expert_groups.count(t) > 0; })) {
+                continue;
+            }
             const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il); });
             if (it_dev == devices.end()) {
                 continue;

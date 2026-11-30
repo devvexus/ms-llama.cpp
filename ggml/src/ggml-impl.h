@@ -104,6 +104,32 @@ static inline bool ggml_impl_is_view(const struct ggml_tensor * t) {
     return t->view_src != NULL;
 }
 
+// MUL_MAT_ID expert groups (ggml_mul_mat_id_groups): src[3] is the expert map, group 0 is src[0], group g > 0 is src[3 + g]
+static inline const struct ggml_tensor * ggml_mul_mat_id_map(const struct ggml_tensor * t) {
+    return t->op == GGML_OP_MUL_MAT_ID ? t->src[3] : NULL;
+}
+
+static inline int ggml_mul_mat_id_n_groups(const struct ggml_tensor * t) {
+    if (ggml_mul_mat_id_map(t) == NULL) {
+        return 1;
+    }
+    int n = 1;
+    while (n < GGML_MUL_MAT_ID_MAX_GROUPS && t->src[3 + n] != NULL) {
+        n++;
+    }
+    return n;
+}
+
+static inline const struct ggml_tensor * ggml_mul_mat_id_group(const struct ggml_tensor * t, int g) {
+    return g == 0 ? t->src[0] : t->src[3 + g];
+}
+
+// the number of experts of a MUL_MAT_ID: of all groups together
+static inline int64_t ggml_mul_mat_id_n_expert(const struct ggml_tensor * t) {
+    const struct ggml_tensor * map = ggml_mul_mat_id_map(t);
+    return map != NULL ? map->ne[0] : t->src[0]->ne[2];
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : logf(1 + expf(input));
 }

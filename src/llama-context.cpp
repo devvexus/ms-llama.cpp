@@ -3163,7 +3163,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+    if (node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    // MS expert groups: src is group g of a grouped expert tensor, expert e is its matrix map[e] & 0xFFFF if map[e] >> 16 == g
+    const std::vector<int32_t> * map = nullptr;
+    int32_t group = 0;
+    for (const auto & [w, eg] : lctx->model.ms_expert_groups) {
+        const auto it = std::find(eg.as.begin(), eg.as.end(), src);
+        if (it != eg.as.end()) {
+            map   = &eg.map;
+            group = (int32_t) (it - eg.as.begin());
+            break;
+        }
+    }
+    if (map == nullptr ? node->src[0] != dst : std::find(node->src, node->src + GGML_MAX_SRC, dst) == node->src + GGML_MAX_SRC) {
         return false;
     }
 
@@ -3175,21 +3190,27 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+    if (ids != st.ids) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
-
-        st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
-            }
-        }
-
         st.ids = ids;
+    }
+
+    st.used.assign(n_expert, false);
+    for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+        for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+            int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+            if (map != nullptr) {
+                GGML_ASSERT(id >= 0 && id < (int32_t) map->size());
+                if ((*map)[id] >> 16 != group) {
+                    continue;
+                }
+                id = (*map)[id] & 0xFFFF;
+            }
+            GGML_ASSERT(id >= 0 && id < n_expert);
+            st.used[id] = true;
+        }
     }
 
     // group consecutive experts and copy them together

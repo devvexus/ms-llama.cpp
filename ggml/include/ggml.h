@@ -1331,6 +1331,19 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
 
+    // ggml_mul_mat_id with the experts stored in n_groups tensors ("expert groups", MS per-expert widths, MS_C types only):
+    // as[g] = [cols, rows, n_g] holds the experts of group g, map = [n_expert] (i32) with map[e] = (g << 16) | (index of
+    // expert e in as[g]); the result is that of ggml_mul_mat_id on the n_expert experts (ids are expert ids)
+    // n_groups = 1 .. GGML_MUL_MAT_ID_MAX_GROUPS; with n_groups = 1 and map = NULL this is ggml_mul_mat_id
+    #define GGML_MUL_MAT_ID_MAX_GROUPS 6
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_groups(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * const * as,
+            int                   n_groups,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * map);
+
     // A: m columns, n rows,
     // B: p columns, n rows,
     // result is m columns, p rows

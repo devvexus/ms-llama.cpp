@@ -1922,9 +1922,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
-        ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots);
+    ggml_tensor * res = nullptr;
+    // experts in MS expert groups (one width per group): one matmul over all groups, see ggml_mul_mat_id_groups
+    if (const auto it = model.ms_expert_groups.find(w); it != model.ms_expert_groups.end()) {
+        GGML_ASSERT(slots == nullptr && "the MoE cache does not hold layers with MS expert groups");
+        const llama_ms_expert_groups & eg = it->second;
+        res = ggml_mul_mat_id_groups(ctx0, eg.as.data(), (int) eg.as.size(), cur_mm, ids, eg.map_t);
+    } else {
+        res = slots == nullptr ?
+            ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
+            ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots);
+    }
 
     prec_policy.apply(res);
 

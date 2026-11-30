@@ -1860,7 +1860,17 @@ static void ggml_compute_forward_mul_mat_id(
 
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
-    const int n_as  = ne02;       // n_expert
+    const int n_as  = (int) ggml_mul_mat_id_n_expert(dst); // n_expert (of all expert groups)
+
+    // expert groups (ggml_mul_mat_id_groups): expert e is matrix map[e] & 0xFFFF of group map[e] >> 16
+    const struct ggml_tensor * map = ggml_mul_mat_id_map(dst);
+    const int32_t * map_d = map != NULL ? (const int32_t *) map->data : NULL;
+    for (int g = 1; g < ggml_mul_mat_id_n_groups(dst); ++g) {
+        const struct ggml_tensor * a = ggml_mul_mat_id_group(dst, g);
+        // src1 is converted once for all groups
+        GGML_ASSERT(type_traits_cpu[a->type].vec_dot_type == vec_dot_type && a->nb[0] == ggml_type_size(a->type));
+        GGML_ASSERT(a->ne[0] == ne00 && a->ne[1] == ne01);
+    }
 
     void * wdata_cur = params->wdata;
 
@@ -1963,11 +1973,18 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        if (map_d == NULL &&
+                ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        const struct ggml_tensor * src0_a = src0; // the tensor that holds expert cur_a
+        int64_t ia = cur_a;                       // its index there
+        if (map_d != NULL) {
+            src0_a = ggml_mul_mat_id_group(dst, map_d[cur_a] >> 16);
+            ia     = map_d[cur_a] & 0xFFFF;
+        }
+        const char * src0_cur = (const char *) src0_a->data + ia * src0_a->nb[2];
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2008,7 +2025,7 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
             ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
+                dst, src0_a, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
                 src0_cur, matrix_rows, row_size, src1_cont, wdata, rows_f32
             );
@@ -3181,7 +3198,7 @@ struct ggml_cplan ggml_graph_plan(
                         const struct ggml_tensor * src1 = node->src[1];
                         const struct ggml_tensor * ids = node->src[2];
                         const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
-                        const int n_as = src0->ne[2];
+                        const int n_as = (int) ggml_mul_mat_id_n_expert(node);
                         // src1
                         if (src1->type != vec_dot_type) {
                             cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);

@@ -5,6 +5,7 @@
 //    activations on x86), against references of the same integer math
 //  - the same results with 1, 4 and all threads, and for two mat-vecs of one column in one graph
 //  - MUL_MAT_ID (MoE experts) with the weights in a CPU buffer
+//  - MUL_MAT_ID with the experts in MS expert groups of different widths, on the CPU and on a GPU backend if there is one
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -84,6 +85,7 @@ enum scale_mode {
     SCALE_MIXED, // zero, FP16 subnormals, many magnitudes up to 2047, both signs
     SCALE_POW2,  // one power of two per row: with small integer activations all partial sums are exact in float
     SCALE_LARGE, // SCALE_MIXED, and 3000 in some blocks (32*d does not fit in FP16)
+    SCALE_SMALL, // 2^-13 .. 2^-10, both signs: weights of the size of a model's (no FP16 overflow on a GPU)
 };
 
 static float make_scale(scale_mode mode, int64_t r, int64_t b) {
@@ -93,6 +95,9 @@ static float make_scale(scale_mode mode, int64_t r, int64_t b) {
     }
     if (mode == SCALE_LARGE && r % 5 == 2 && b % 2 == 1) {
         return 3000.0f;
+    }
+    if (mode == SCALE_SMALL) {
+        return ldexpf((r + b) % 2 ? -1.0f : 1.0f, -10 - (int) ((r*3 + b) % 4));
     }
     const float m = mag[(r*5 + b*3 + 4) % 9];
     return (r + b) % 2 ? -m : m;
@@ -152,7 +157,7 @@ static ms_weights make_weights(int k, int64_t K, int64_t M, scale_mode mode) {
 }
 
 // N columns of K activations. mode 0: by 512 values, uniform with outliers, all zero, all +-1 (+-127 or +-8191 after
-// quantization), or one spike in each 32 values; mode 1: integers in [-3, 3] times a power of two per column
+// quantization), or one spike in each 32 values; mode 1: integers in [-3, 3] times a power of two per column; mode 2: uniform in [-1, 1]
 static std::vector<float> make_x(int64_t K, int64_t N, int mode) {
     std::vector<float> x(K*N);
     for (int64_t c = 0; c < N; c++) {
@@ -160,6 +165,10 @@ static std::vector<float> make_x(int64_t K, int64_t N, int mode) {
             float & xi = x[c*K + i];
             if (mode == 1) {
                 xi = ldexpf((float) ((int) (rng() % 7) - 3), (int) (c % 5) - 2);
+                continue;
+            }
+            if (mode == 2) {
+                xi = frand(-1.0f, 1.0f);
                 continue;
             }
             switch ((i/QK + c) % 4) {
@@ -781,6 +790,165 @@ static void test_mul_mat_id(int k, ggml_backend_t be) {
     printf("  MUL_MAT_ID, CPU buffer: %lld outputs (largest error %.2g of the bound)\n", (long long) n_out, worst);
 }
 
+// MUL_MAT_ID with the experts in MS expert groups (ggml_mul_mat_id_groups), on the CPU and on a GPU if there is one. Group g
+// holds the experts e with group_of[e] == g, ascending, taken from a full set of all experts of type MS_C<ks[g]>. Each output
+// slot must be bitwise the slot of ggml_mul_mat_id on that full set (same backend), and within the bound of ref_f32 of its
+// expert on the CPU; on the GPU the error against ref_f32 is checked as a normalized MSE
+struct groups_case {
+    std::vector<int> ks; // MS_C width of each group
+    int pattern;         // the group of expert e: (e*7 + e/3 + pattern) % G
+};
+
+static void test_mul_mat_id_groups(ggml_backend_t be, bool is_cpu) {
+    const int n_exp  = 32;
+    const int n_used = 8;
+    const int64_t M  = 128;
+    const groups_case gcases[] = {
+        { { 4, 4 }, 0 }, // one width: the results of ggml_mul_mat_id
+        { { 4, 3 }, 1 },
+        { { 3, 5, 4 }, 2 },
+        { { 6, 1 }, 3 },
+        { { 2, 3, 4, 5, 6, 1 }, 4 },
+    };
+    int64_t n_out = 0, n_bad = 0, n_diff = 0;
+    double worst = -1.0, nmse_max = 0.0;
+
+    for (const int64_t K : { (int64_t) 2048, (int64_t) 512 }) {
+        const bool bcast = K == 2048; // gate/up: one input per token; down: one per slot
+        for (const groups_case & gc : gcases) {
+            const int G = (int) gc.ks.size();
+            std::vector<int> group_of(n_exp), index_of(n_exp), n_in(G, 0);
+            for (int e = 0; e < n_exp; e++) {
+                group_of[e] = (e*7 + e/3 + gc.pattern) % G;
+                index_of[e] = n_in[group_of[e]]++;
+            }
+
+            // one full set of experts per width
+            std::vector<int> kd;
+            for (int k : gc.ks) {
+                if (std::find(kd.begin(), kd.end(), k) == kd.end()) {
+                    kd.push_back(k);
+                }
+            }
+            std::vector<std::vector<ms_weights>> sets(7);
+            for (int k : kd) {
+                for (int e = 0; e < n_exp; e++) {
+                    sets[k].push_back(make_weights(k, K, M, SCALE_SMALL));
+                }
+            }
+
+            for (const int64_t N : { (int64_t) 1, (int64_t) 4, (int64_t) 8, (int64_t) 9, (int64_t) 33, (int64_t) 128 }) {
+                const int64_t ncols = bcast ? 1 : n_used;
+                const std::vector<float> x = make_x(K, ncols*N, 2);
+
+                // n_used different experts per token, every expert used over the tokens of N >= 4
+                std::vector<int32_t> ids(n_used*N);
+                for (int64_t t = 0; t < N; t++) {
+                    for (int s = 0; s < n_used; s++) {
+                        ids[t*n_used + s] = (int32_t) ((t*7 + s*4) % n_exp);
+                    }
+                }
+
+                const ggml_init_params ip = { 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context * ctx_w = ggml_init(ip);
+                ggml_context * ctx   = ggml_init(ip);
+                ggml_tensor * full[7] = {};
+                for (int k : kd) {
+                    full[k] = ggml_new_tensor_3d(ctx_w, ms_type(k), K, M, n_exp);
+                }
+                ggml_tensor * as[GGML_MUL_MAT_ID_MAX_GROUPS] = {};
+                for (int g = 0; g < G; g++) {
+                    as[g] = ggml_new_tensor_3d(ctx_w, ms_type(gc.ks[g]), K, M, n_in[g]);
+                }
+                ggml_tensor * map = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, n_exp);
+                ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, be);
+                std::vector<int32_t> map_data(n_exp);
+                for (int e = 0; e < n_exp; e++) {
+                    for (int k : kd) {
+                        ggml_backend_tensor_set(full[k], sets[k][e].data.data(), e*full[k]->nb[2], sets[k][e].data.size());
+                    }
+                    const int g = group_of[e];
+                    ggml_backend_tensor_set(as[g], sets[gc.ks[g]][e].data.data(), index_of[e]*as[g]->nb[2], sets[gc.ks[g]][e].data.size());
+                    map_data[e] = (g << 16) | index_of[e];
+                }
+                ggml_backend_tensor_set(map, map_data.data(), 0, ggml_nbytes(map));
+
+                ggml_tensor * X   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ncols, N);
+                ggml_tensor * I   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, N);
+                ggml_tensor * out = ggml_mul_mat_id_groups(ctx, as, G, X, I, map);
+                ggml_tensor * out_full[7] = {};
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                for (int k : kd) {
+                    out_full[k] = ggml_mul_mat_id(ctx, full[k], X, I);
+                    ggml_build_forward_expand(gf, out_full[k]);
+                }
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+                ggml_backend_tensor_set(X, x.data(), 0, ggml_nbytes(X));
+                ggml_backend_tensor_set(I, ids.data(), 0, ggml_nbytes(I));
+
+                if (!ggml_backend_supports_op(be, out)) {
+                    CHECK(false, "MUL_MAT_ID with expert groups not supported by %s", ggml_backend_name(be));
+                } else {
+                    std::vector<float> res(ggml_nelements(out), NAN);
+                    ggml_backend_tensor_set(out, res.data(), 0, ggml_nbytes(out));
+                    if (is_cpu) {
+                        ggml_backend_cpu_set_n_threads(be, nths[2]);
+                    }
+                    CHECK(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "graph compute failed");
+                    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                    std::vector<float> res_full[7];
+                    for (int k : kd) {
+                        res_full[k].resize(ggml_nelements(out_full[k]));
+                        ggml_backend_tensor_get(out_full[k], res_full[k].data(), 0, ggml_nbytes(out_full[k]));
+                    }
+
+                    // dst [M, n_used, N]: slot (s, t) is expert ids[t][s] times the b column (bcast ? t : t*n_used + s)
+                    int64_t bad = 0, diff = 0;
+                    double err2 = 0.0, ref2 = 0.0;
+                    for (int64_t t = 0; t < N; t++) {
+                        for (int s = 0; s < n_used; s++) {
+                            const int e = ids[t*n_used + s];
+                            const int k = gc.ks[group_of[e]];
+                            const size_t o0 = (size_t) (t*n_used + s)*M;
+                            const std::vector<float> o(res.begin() + o0, res.begin() + o0 + M);
+                            diff += memcmp(o.data(), res_full[k].data() + o0, M*sizeof(float)) != 0;
+
+                            const int64_t c = bcast ? t : t*n_used + s;
+                            const std::vector<float> xc(x.begin() + c*K, x.begin() + (c + 1)*K);
+                            const expected ref = ref_f32(sets[k][e], xc, 1, false);
+                            if (is_cpu) {
+                                bad += count_bad(o, ref, worst);
+                            }
+                            for (int64_t r = 0; r < M; r++) {
+                                err2 += (o[r] - ref.y[r])*(o[r] - ref.y[r]);
+                                ref2 += ref.y[r]*ref.y[r];
+                            }
+                        }
+                    }
+                    nmse_max = std::max(nmse_max, err2/std::max(ref2, 1e-30));
+                    n_out  += M*n_used*N;
+                    n_bad  += bad;
+                    n_diff += diff;
+                    CHECK(diff == 0, "%s: MUL_MAT_ID groups K=%lld N=%lld G=%d: %lld slots differ from ggml_mul_mat_id on the full set",
+                          ggml_backend_name(be), (long long) K, (long long) N, G, (long long) diff);
+                    CHECK(bad == 0, "%s: MUL_MAT_ID groups K=%lld N=%lld G=%d: %lld outputs differ from the reference",
+                          ggml_backend_name(be), (long long) K, (long long) N, G, (long long) bad);
+                }
+
+                ggml_backend_buffer_free(buf);
+                ggml_backend_buffer_free(buf_w);
+                ggml_free(ctx);
+                ggml_free(ctx_w);
+            }
+        }
+    }
+    printf("  MUL_MAT_ID expert groups, %s: %lld outputs, %lld slots not bitwise ggml_mul_mat_id, %lld outputs off the reference "
+           "(largest error %.2g of the bound), largest NMSE %.2g\n", ggml_backend_name(be), (long long) n_out, (long long) n_diff,
+           (long long) n_bad, worst, nmse_max);
+    CHECK(nmse_max < 5e-4, "%s: MUL_MAT_ID groups: NMSE %.2g against the reference", ggml_backend_name(be), nmse_max);
+}
+
 // the CPU_REPACK buffer logs each tensor at the debug level
 static void log_no_debug(ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
@@ -825,6 +993,19 @@ int main(void) {
         test_mul_mat(k, be, buft_repack);
         test_pairs(k, be, buft_repack);
         test_mul_mat_id(k, be);
+    }
+
+    printf("MUL_MAT_ID with MS expert groups\n");
+    test_mul_mat_id_groups(be, true);
+    ggml_backend_t be_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    if (be_gpu == nullptr) {
+        be_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+    }
+    if (be_gpu != nullptr) {
+        test_mul_mat_id_groups(be_gpu, false);
+        ggml_backend_free(be_gpu);
+    } else {
+        printf("  no GPU backend, GPU check skipped\n");
     }
 
     ggml_backend_free(be);

@@ -6464,6 +6464,152 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// MUL_MAT_ID with the experts in MS expert groups (ggml_mul_mat_id_groups): expert e is in group (e*7 + e/3 + pattern) % G
+// (not contiguous), at its index among the experts of its group in ascending order
+// mode 0: one MUL_MAT_ID; mode 1: gate + up + SWIGLU, gate and up with the same groups (one map tensor); mode 2: the same
+// with another map and other group types for gate; mode 3: mode 1 plus a shared expert (gate + up + SWIGLU of a MUL_MAT)
+struct test_mul_mat_id_groups : public test_case {
+    const std::vector<ggml_type> types; // the type of each group
+    const int n_mats;
+    const int n_used;
+    const bool b; // broadcast b matrix
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int mode;
+    const int pattern;
+
+    std::vector<std::pair<ggml_tensor *, std::vector<int32_t>>> maps; // map tensors and their data
+
+    std::string vars() override {
+        std::string s = "types=[";
+        for (size_t i = 0; i < types.size(); i++) {
+            s += (i ? "," : "") + std::string(ggml_type_name(types[i]));
+        }
+        return s + "]," + VARS_TO_STR8(n_mats, n_used, b, m, n, k, mode, pattern);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_GROUPS";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * k * n * n_used * (mode == 0 ? 1 : 2);
+    }
+
+    bool run_whole_graph() override { return mode != 0; }
+
+    test_mul_mat_id_groups(std::vector<ggml_type> types, int n_mats = 256, int n_used = 8, bool b = true,
+            int64_t m = 512, int64_t n = 1, int64_t k = 2048, int mode = 0, int pattern = 0)
+        : types(types), n_mats(n_mats), n_used(n_used), b(b), m(m), n(n), k(k), mode(mode), pattern(pattern) {
+            GGML_ASSERT(types.size() >= 2 && types.size() <= GGML_MUL_MAT_ID_MAX_GROUPS);
+            GGML_ASSERT(n_used <= n_mats && (mode == 0 || b));
+        }
+
+    // the groups of one MUL_MAT_ID and its map
+    ggml_tensor * build_groups(ggml_context * ctx, const std::vector<ggml_type> & tg, int pat, ggml_tensor * map, ggml_tensor * b_in, ggml_tensor * ids) {
+        const int G = (int) tg.size();
+        std::vector<int32_t> map_data(n_mats);
+        std::vector<int64_t> n_in(G, 0);
+        for (int e = 0; e < n_mats; e++) {
+            const int g = (e*7 + e/3 + pat) % G;
+            map_data[e] = (g << 16) | (int32_t) n_in[g]++;
+        }
+        if (map == nullptr) {
+            map = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_mats);
+            ggml_set_name(map, "map");
+            maps.emplace_back(map, map_data);
+        }
+        ggml_tensor * as[GGML_MUL_MAT_ID_MAX_GROUPS] = {};
+        for (int g = 0; g < G; g++) {
+            GGML_ASSERT(n_in[g] > 0);
+            as[g] = ggml_new_tensor_3d(ctx, tg[g], k, m, n_in[g]);
+        }
+        return ggml_mul_mat_id_groups(ctx, as, G, b_in, ids, map);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        maps.clear();
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        if (mode == 0) {
+            ggml_tensor * b_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
+            ggml_set_name(b_in, "b");
+            ggml_tensor * out = build_groups(ctx, types, pattern, nullptr, b_in, ids);
+            ggml_set_name(out, "out");
+            return out;
+        }
+
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(input, "b");
+        ggml_tensor * b_in = ggml_reshape_3d(ctx, input, k, 1, n);
+
+        ggml_tensor * up = build_groups(ctx, types, pattern, nullptr, b_in, ids);
+        ggml_tensor * gate;
+        if (mode == 2) {
+            std::vector<ggml_type> tg(types.rbegin(), types.rend());
+            gate = build_groups(ctx, tg, pattern + 1, nullptr, b_in, ids);
+        } else {
+            gate = build_groups(ctx, types, pattern, maps.back().first, b_in, ids);
+        }
+        ggml_tensor * out = ggml_swiglu_split(ctx, gate, up);
+        if (mode == 3) {
+            ggml_tensor * shared_up   = ggml_new_tensor_2d(ctx, types[0], k, m);
+            ggml_tensor * shared_gate = ggml_new_tensor_2d(ctx, types[0], k, m);
+            ggml_tensor * shared = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, shared_gate, input), ggml_mul_mat(ctx, shared_up, input));
+            out = ggml_add(ctx, out, ggml_reshape_3d(ctx, shared, m, 1, n));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void init_ids(ggml_context * ctx) {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op) || strcmp(t->name, "map") == 0) {
+                continue;
+            }
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<int32_t> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    data[i] = i % n_mats;
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+            }
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        for (const auto & [t, data] : maps) {
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+        init_ids(ctx);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_ids(ctx);
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -12919,6 +13065,54 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 64, 33, 1536, 80));
     }
 
+    // MS_C MUL_MAT_ID edge cases: batches between the mat-vec and 16, one expert with all pairs, every expert with every token,
+    // mostly empty experts; gate + up + GLU with row and column tails, GEGLU, a src1 column per used expert
+    for (ggml_type type_a : ms_c_types) {
+        for (int n : {10, 13, 15}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+        for (bool b : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 1, 1, b, 200, 300, 1024));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, b, 72, 100, 512));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 2, false, 64, 40, 512));
+        for (int n : {13, 100, 300}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, n, 200, 1024,
+                true, 16, 4, true, false, true, false, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_GEGLU, 64, 512, 512,
+            true, 8, 2, false, false, true, false, {1, 1}));
+    }
+    // so many experts that the sort scans the pairs in smaller chunks (6144), or does not fit and the old ids helper runs (8192)
+    for (int n_mats : {6144, 8192}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MS_C4, GGML_TYPE_F32, n_mats, 2, false, 16, 20, 512));
+    }
+
+    // MS expert groups at the shapes of Qwen3.6-35B-A3B: gate/up and down, 2 groups of one width (the results of one tensor),
+    // 2 and 3 groups of different widths; gate + up + SWIGLU with one map (fused mat-vec), with two maps, with a shared expert
+    {
+        const std::vector<std::vector<ggml_type>> group_types = {
+            { GGML_TYPE_MS_C4, GGML_TYPE_MS_C4 },
+            { GGML_TYPE_MS_C4, GGML_TYPE_MS_C3 },
+            { GGML_TYPE_MS_C5, GGML_TYPE_MS_C3, GGML_TYPE_MS_C4 },
+        };
+        for (const auto & types : group_types) {
+            for (int n : {1, 2, 5, 8, 9, 16, 32, 64, 128, 512}) {
+                test_cases.emplace_back(new test_mul_mat_id_groups(types, 256, 8, true,  512,  n, 2048, 0, n % 3));
+                test_cases.emplace_back(new test_mul_mat_id_groups(types, 256, 8, false, 2048, n, 512,  0, n % 3));
+            }
+            for (int n : {1, 4, 8, 32, 512}) {
+                test_cases.emplace_back(new test_mul_mat_id_groups(types, 256, 8, true, 512, n, 2048, 1));
+                test_cases.emplace_back(new test_mul_mat_id_groups(types, 256, 8, true, 512, n, 2048, 2));
+            }
+            test_cases.emplace_back(new test_mul_mat_id_groups(types, 256, 8, true, 512, 1, 2048, 3));
+        }
+        // the most groups, one expert in a group
+        test_cases.emplace_back(new test_mul_mat_id_groups({ GGML_TYPE_MS_C1, GGML_TYPE_MS_C2, GGML_TYPE_MS_C3, GGML_TYPE_MS_C4,
+            GGML_TYPE_MS_C5, GGML_TYPE_MS_C6 }, 32, 4, false, 64, 33, 1024));
+        test_cases.emplace_back(new test_mul_mat_id_groups({ GGML_TYPE_MS_C6, GGML_TYPE_MS_C2 }, 2, 2, true, 64, 3, 512));
+    }
+
     // Test IQP panel path for all grid IQ types
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS}) {
@@ -14545,6 +14739,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 1792, bs, 2048));
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 1792, bs, 2048, 1));
             }
+        }
+    }
+
+    // qwen3.6-35b-a3b experts in MS expert groups: one width in 2 groups (as one tensor), and MS_C4/MS_C3 halves
+    for (int bs : {1, 8, 32, 512}) {
+        for (const std::vector<ggml_type> & types : { std::vector<ggml_type>{ GGML_TYPE_MS_C4, GGML_TYPE_MS_C4 },
+                                                      std::vector<ggml_type>{ GGML_TYPE_MS_C4, GGML_TYPE_MS_C3 } }) {
+            test_cases.emplace_back(new test_mul_mat_id_groups(types, 256, 8, true,  512,  bs, 2048)); // gate, up
+            test_cases.emplace_back(new test_mul_mat_id_groups(types, 256, 8, false, 2048, bs, 512));  // down
+        }
+    }
+
+    // qwen3.6-35b-a3b expert groups gate + up + SWIGLU at prompt batches (two maps, as in per-expert widths)
+    for (int bs : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id_groups({ GGML_TYPE_MS_C4, GGML_TYPE_MS_C5 }, 256, 8, true, 512, bs, 2048, 2));
+    }
+
+    // qwen3.6-35b-a3b dense projections at prompt batches, MS_C against BF16 (NVIDIA's NVFP4 keeps them BF16):
+    // q/qkv 8192 x 2048, gate 4096 x 2048, out 2048 x 4096
+    for (ggml_type type_a : {GGML_TYPE_MS_C4, GGML_TYPE_MS_C6, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
+        for (int bs : {512, 2048}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 8192, bs, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, bs, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));
+            // Qwen3.8-27B: n_embd 5120, FFN 17408
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 17408, bs, 5120, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5120, bs, 17408, {1, 1}, {1, 1}));
         }
     }
 
