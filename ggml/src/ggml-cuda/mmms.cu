@@ -2592,25 +2592,25 @@ static bool mmms_id_tuned_fits(const int bn) {
 }
 
 #ifndef MMMS_F16_TUNED_TILE
-#define MMMS_F16_TUNED_TILE 1 // f16 sums on tuned devices: the tuned tile rule too (measured with GGML_CUDA_MMMS_ACC=f16)
+#define MMMS_F16_TUNED_TILE 1 // f16 sums on tuned devices: the tuned tile rule up to 32 columns (measured with GGML_CUDA_MMMS_ACC=f16)
 #endif
 
-// allow_tuned: the tuned rule may apply (else the rule of ms-frac-widths)
-static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const bool allow_tuned, bool * tuned = nullptr) {
+// tuned_max: the widest tile the tuned rule may pick (0: the rule of ms-frac-widths only)
+static int mmms_id_bn(const int64_t n_pairs, const int64_t n_expert, const int tuned_max, bool * tuned = nullptr) {
     static const int bn_env = getenv("GGML_CUDA_MMMS_ID_BN") ? atoi(getenv("GGML_CUDA_MMMS_ID_BN")) : 0;
     if (tuned) {
         *tuned = false;
     }
     if (bn_env == 16 || bn_env == 32 || bn_env == 64 || bn_env == 128) {
         if (tuned) {
-            *tuned = allow_tuned && bn_env >= 32 && mmms_id_tuned_fits(bn_env);
+            *tuned = bn_env >= 32 && bn_env <= tuned_max && mmms_id_tuned_fits(bn_env);
         }
         return bn_env;
     }
     const int64_t mean = (n_pairs + n_expert - 1)/n_expert;
-    if (allow_tuned) {
+    {
         const int bn = mean <= 16 ? 32 : mean <= 32 ? 64 : 128;
-        if (mmms_id_tuned_fits(bn)) {
+        if (bn <= tuned_max && mmms_id_tuned_fits(bn)) {
             if (tuned) {
                 *tuned = true;
             }
@@ -2637,7 +2637,7 @@ static void ggml_cuda_mul_mat_ms_id_old(ggml_backend_cuda_context & ctx, const g
     const int     n_used  = ids->ne[0];
     const int     n_pairs = ne12*n_used;
     const bool    acc_f16 = mmms_use_f16_sums(ggml_cuda_get_device());
-    const int     bn      = mmms_id_bn(n_pairs, n_expert, /*allow_tuned =*/ false);
+    const int     bn      = mmms_id_bn(n_pairs, n_expert, /*tuned_max =*/ 0);
     const int     nwarps  = bn <= 32 ? 4 : 8;
 
     int64_t ne02_max = 0;
@@ -2719,7 +2719,7 @@ static void ggml_cuda_mul_mat_ms_id_impl(ggml_backend_cuda_context & ctx, const 
     const bool    acc_f16  = mmms_use_f16_sums(id);
     const bool    tn       = mmms_tuned(id);
     bool          tuned    = false;
-    const int     bn0      = mmms_id_bn(n_pairs, n_expert, !acc_f16 || MMMS_F16_TUNED_TILE, &tuned);
+    const int     bn0      = mmms_id_bn(n_pairs, n_expert, !acc_f16 ? 128 : MMMS_F16_TUNED_TILE ? 32 : 0, &tuned);
     const int     bn       = node_up ? std::min(std::max(bn0, 32), 64) : bn0;
     static const int nw_env = getenv("GGML_CUDA_MMMS_ID_NW") ? atoi(getenv("GGML_CUDA_MMMS_ID_NW")) : 0;
     const bool    nw_valid = (nw_env == 8 && (bn == 32 || bn == 64)) || (nw_env == 4 && bn == 32); // GGML_CUDA_MMMS_ID_NW
