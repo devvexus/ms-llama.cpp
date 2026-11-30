@@ -500,7 +500,7 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
             da = mmms_load_d(xa, ib, bl::bs);
             db = mmms_load_d(xb, ib, bl::bs);
         };
-        auto load_words2 = [&](const int kc) {
+        [[maybe_unused]] auto load_words2 = [&](const int kc) {
             const int ib = kc / cpb;
             const int c  = kc % cpb;
             mmms_load_words<k>(xa, ib, c, t, wa2);
@@ -620,7 +620,7 @@ static __device__ __forceinline__ void mul_mat_ms_c_body(
 
         if constexpr (glu) {
             // the gate warps pass their sums through smem (the y stages, all warps are done with them), the up warps write
-            float * dz = a.dst + i13*a.s3 + i12*a.s2;
+            [[maybe_unused]] float * dz = a.dst + i13*a.s3 + i12*a.s2;
             float * xs = (float *) tile_y;
             constexpr int nh = ntn/2; // n tiles per exchange
             static_assert((nwarps/2)*nh*4*WARP_SIZE*sizeof(float) <= MMMS_NSTAGES*sbytes, "glu exchange does not fit");
