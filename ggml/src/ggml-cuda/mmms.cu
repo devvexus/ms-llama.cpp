@@ -1919,12 +1919,18 @@ struct mmms_sm_info {
 };
 static const mmms_sm_info & mmms_sm(const int id) {
     static mmms_sm_info info[GGML_CUDA_MAX_DEVICES] = {};
-    if (info[id].smem_sm == 0) {
+    static bool         done[GGML_CUDA_MAX_DEVICES] = {};
+    if (!done[id]) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         cudaDeviceProp prop;
         CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
         info[id].smem_rsv   = prop.reservedSharedMemPerBlock;
         info[id].threads_sm = prop.maxThreadsPerMultiProcessor;
         info[id].smem_sm    = prop.sharedMemPerMultiprocessor;
+#else
+        info[id] = {0, 0, 0}; // the MS tensor-core paths are NVIDIA-only: every gate fails
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        done[id] = true;
     }
     return info[id];
 }
@@ -2397,6 +2403,7 @@ static __global__ void __launch_bounds__(MMMS_SORT_NT)
 mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ map_a, const int32_t * __restrict__ map_b,
         int32_t * __restrict__ ids_dst, const mmms_sort_args sa, const int n_tokens, const int n_used, const int si1, const int n_expert,
         const int bn, const int chunk_n) {
+#if defined(TURING_MMA_AVAILABLE)
     extern __shared__ int sort_sm[];
     int * hist  = sort_sm;                       // pairs per expert
     int * off   = hist  + n_expert;              // first sorted pair of the expert
@@ -2513,6 +2520,10 @@ mmms_ids_sort(const int32_t * __restrict__ ids, const int32_t * __restrict__ map
             }
         }
     }
+#else
+    GGML_UNUSED_VARS(ids, map_a, map_b, ids_dst, sa, n_tokens, n_used, si1, n_expert, bn, chunk_n);
+    NO_DEVICE_CODE;
+#endif // defined(TURING_MMA_AVAILABLE)
 }
 
 // gate/up fusion of MUL_MAT_ID: 8 warps (4 on 64 gate rows, 4 on the same up rows), 32 or 64 column tiles
