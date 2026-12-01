@@ -439,17 +439,19 @@ jobs:
           set -euo pipefail
           R="$PWD/release"
           mkdir -p "$R"
-          # Windows: the CPU build (llama-server, tools, CPU backend) plus the CUDA backend and runtime DLLs, in one flat zip
+          # Windows: the CPU build (llama-server, tools, CPU backend) plus the CUDA backend and runtime DLLs, in one flat zip,
+          # with the QUICKSTART.md of ms-v1.0's zips
           bundle() {
             local d
             d=$(mktemp -d)
             unzip -q "$1" -d "$d"
             unzip -q -o "$2" -d "$d"
+            cp "$4" "$d/QUICKSTART.md"
             (cd "$d" && zip -q -r "$R/$3" .)
             rm -rf "$d"
           }
-          bundle artifact/ms-win-cpu-x64.zip   artifact/ms-win-cuda-12.9-x64.zip   ms-llama-win-x64-cuda12.zip
-          bundle artifact/ms-win-cpu-arm64.zip artifact/ms-win-cuda-13.5-arm64.zip ms-llama-win-arm64-cuda.zip
+          bundle artifact/ms-win-cpu-x64.zip   artifact/ms-win-cuda-12.9-x64.zip   ms-llama-win-x64-cuda12.zip .github/ms-release/QUICKSTART-win-x64-cuda.md
+          bundle artifact/ms-win-cpu-arm64.zip artifact/ms-win-cuda-13.5-arm64.zip ms-llama-win-arm64-cuda.zip .github/ms-release/QUICKSTART-win-arm64-cuda.md
           cp artifact/ms-win-cpu-x64.zip   "$R/ms-llama-win-x64-cpu.zip"
           cp artifact/ms-win-cpu-arm64.zip "$R/ms-llama-win-arm64-cpu.zip"
           cp artifact/ms-llama-*.tar.gz "$R/"
