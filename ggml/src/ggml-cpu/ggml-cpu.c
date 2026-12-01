@@ -3133,6 +3133,7 @@ struct ggml_cplan ggml_graph_plan(
     memset(&cplan, 0, sizeof(struct ggml_cplan));
 
     int max_tasks = 1;
+    int max_tasks_not_get_rows = 1;
 
     // thread scheduling for the different operations + work buffer size estimation
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -3141,6 +3142,9 @@ struct ggml_cplan ggml_graph_plan(
         const int n_tasks = ggml_get_n_tasks(node, n_threads);
 
         max_tasks = MAX(max_tasks, n_tasks);
+        if (node->op != GGML_OP_GET_ROWS) {
+            max_tasks_not_get_rows = MAX(max_tasks_not_get_rows, n_tasks);
+        }
 
         size_t cur = 0;
 
@@ -3355,6 +3359,13 @@ struct ggml_cplan ggml_graph_plan(
 
     if (work_size > 0) {
         work_size += CACHE_LINE_SIZE*(n_threads);
+    }
+
+    // a graph whose only multi-threaded node is GET_ROWS (the input embeddings of a model offloaded to a GPU) runs on one thread:
+    // the woken workers would spin (OpenMP KMP_BLOCKTIME, 200 ms) while the GPU computes the ubatch, which slows the GPU where
+    // CPU and GPU share power and memory (GB10: 27B prompt processing -6%)
+    if (max_tasks_not_get_rows == 1) {
+        max_tasks = 1;
     }
 
     cplan.threadpool = threadpool;
