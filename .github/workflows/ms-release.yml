@@ -177,9 +177,12 @@ jobs:
           - cuda: '12.9'
             arch: x64
             defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          # arm64: sm_121a only, as in ms-v1.0. Every NVIDIA GPU on Windows on ARM is a GB10 (RTX Spark, DGX Spark, cc 12.1).
+          # A PTX fallback would not cover a newer one: the 12X rule in ggml-cuda/CMakeLists.txt makes 12X PTX arch-specific
+          # (12Xa), so only compute_90 PTX would, at the cost of a minutes-long JIT of the whole backend and the slower NVFP4 path.
           - cuda: '13.5'
             arch: arm64
-            defines: '-DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake'
+            defines: '-DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake -DCMAKE_CUDA_ARCHITECTURES=121a-real'
 
     steps:
       - name: Clone
