@@ -141,8 +141,14 @@ jobs:
 
       - name: Pack artifacts
         run: |
-          Copy-Item LICENSE, NOTICE, THIRD-PARTY-NOTICES.txt .\build\bin\Release\
+          # Windows zips keep ms-v1.0's file names (LICENSE.txt, NOTICE.txt) and its VERSION.txt
+          Copy-Item LICENSE .\build\bin\Release\LICENSE.txt
+          Copy-Item NOTICE .\build\bin\Release\NOTICE.txt
+          Copy-Item THIRD-PARTY-NOTICES.txt .\build\bin\Release\
           Copy-Item -Recurse licenses .\build\bin\Release\licenses
+          $name = if ("${{ inputs.version }}") { "${{ inputs.version }} (${{ needs.tag.outputs.name }})" } else { "${{ needs.tag.outputs.name }}" }
+          "ms-llama.cpp $name $(git log -1 --format='%H (%cd)' ${{ needs.tag.outputs.sha }})" | Out-File -Encoding ascii .\build\bin\Release\VERSION.txt
+          Get-Content .\build\bin\Release\VERSION.txt
           # the Microsoft C++ runtime (Visual Studio Distributable Code), so the programs start on a clean Windows install
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\${{ matrix.arch }}\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
