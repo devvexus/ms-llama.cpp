@@ -1548,12 +1548,12 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_pool_alloc<char>> mmms_y;
     bool mmms_y_ids = false; // the layout of the MUL_MAT_ID path (src1 columns not padded)
     bool mmms_y_natural = false; // written by the input rotation: row r of mmms_y_src is column r (both layouts when not padded)
-    bool mmms_y_i8 = false; // the int8 y and column scales of the INT8 path (GGML_CUDA_MMMS_INT8)
+    int mmms_y_i8 = 0; // the int8 y and column scales of the INT8 path (GGML_CUDA_MMMS_INT8): 1 the layout of its kernels, 2 natural (sliced pipeline)
 
     void q8_1_cache_reset() {
         mmms_y_src = nullptr;
         mmms_y_natural = false;
-        mmms_y_i8 = false;
+        mmms_y_i8 = 0;
         mmms_y.reset();
         q8_1_cache_src = nullptr;
         q8_1_cache.reset();

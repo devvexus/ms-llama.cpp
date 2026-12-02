@@ -4850,7 +4850,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             cuda_ctx->mmms_y_src     = mm;
             cuda_ctx->mmms_y_ids     = false;
             cuda_ctx->mmms_y_natural = true;
-            cuda_ctx->mmms_y_i8      = false;
+            cuda_ctx->mmms_y_i8      = 0;
             y16  = (half *) cuda_ctx->mmms_y->get();
             y_is = (float *) (cuda_ctx->mmms_y->get() + y_size);
         }
