@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <map>
+#include <set>
 #include <mutex>
 #include <vector>
 
@@ -3332,12 +3333,19 @@ static mmms_i8p_gemm mmms_i8p_gemm_plan(ggml_backend_cuda_context & ctx, const i
     return p;
 }
 
-// per device: the decode stream (highest priority), two more GEMM streams, the events of a matmul; one matmul enqueued at a
-// time. graphs: the pipeline of a matmul captured as a CUDA graph, keyed by every pointer and size it was enqueued with:
+// per backend context and device: the decode stream (highest priority), two more GEMM streams, the events of a matmul; one
+// matmul enqueued at a time. Not shared between contexts: a stream that joins a stream capture (the pipeline forks onto these
+// streams inside a ggml CUDA graph capture of the context's stream) stays in capture mode until that capture ends, so another
+// context (another thread) must not enqueue on it in the meantime. Released with the context (ggml_cuda_mmms_i8p_release).
+// graphs: the pipeline of a matmul captured as a CUDA graph, keyed by every pointer and size it was enqueued with:
 // outside a stream capture a matmul seen before (the same tensors and pool buffers, as in each ubatch of a prompt) is one
-// graph launch instead of 3 launches per slice (the launch cost would dominate small and mid-size matmuls).
+// graph launch instead of 3 launches per slice (the launch cost would dominate small and mid-size matmuls). A matmul is
+// captured the second time it is seen (seen: the keys of the matmuls run once): the last ubatch of a prompt is often never
+// repeated, and capturing it would cost more than it saves and fill the cache. At most MMMS_I8P_GRAPHS graphs per context and
+// device; when the cache is full it is emptied (also the seen keys at MMMS_I8P_SEEN).
 #define MMMS_I8P_KEY    24
-#define MMMS_I8P_GRAPHS 4096
+#define MMMS_I8P_GRAPHS 1024
+#define MMMS_I8P_SEEN   8192
 struct mmms_i8p_res {
     cudaStream_t sd = nullptr;
     cudaStream_t sg[2] = {nullptr, nullptr};
@@ -3347,12 +3355,19 @@ struct mmms_i8p_res {
     cudaEvent_t  eg[MMMS_I8P_MAXS];
     std::mutex   mtx;
     std::map<std::array<uint64_t, MMMS_I8P_KEY>, cudaGraphExec_t> graphs;
+    std::set<std::array<uint64_t, MMMS_I8P_KEY>> seen;
 };
-static mmms_i8p_res & mmms_i8p_resources(const int id) {
-    static mmms_i8p_res res[GGML_CUDA_MAX_DEVICES];
-    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
-    std::call_once(once[id], [id] {
-        mmms_i8p_res & r = res[id];
+struct mmms_i8p_ctx_res {
+    std::map<int, std::unique_ptr<mmms_i8p_res>> dev; // by CUDA device
+};
+static mmms_i8p_res & mmms_i8p_resources(ggml_backend_cuda_context & ctx, const int id) {
+    if (ctx.mmms_i8p == nullptr) {
+        ctx.mmms_i8p = new mmms_i8p_ctx_res();
+    }
+    std::unique_ptr<mmms_i8p_res> & rp = ((mmms_i8p_ctx_res *) ctx.mmms_i8p)->dev[id];
+    if (!rp) {
+        rp = std::make_unique<mmms_i8p_res>();
+        mmms_i8p_res & r = *rp;
         int lo = 0;
         int hi = 0;
         CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
@@ -3367,8 +3382,41 @@ static mmms_i8p_res & mmms_i8p_resources(const int id) {
             CUDA_CHECK(cudaEventCreateWithFlags(&r.ed[i], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&r.eg[i], cudaEventDisableTiming));
         }
-    });
-    return res[id];
+    }
+    return *rp;
+}
+
+void ggml_cuda_mmms_i8p_release(ggml_backend_cuda_context * ctx) {
+    if (ctx->mmms_i8p == nullptr) {
+        return;
+    }
+    mmms_i8p_ctx_res * cr = (mmms_i8p_ctx_res *) ctx->mmms_i8p;
+    int prev = 0;
+    CUDA_CHECK(cudaGetDevice(&prev));
+    for (auto & d : cr->dev) {
+        mmms_i8p_res & r = *d.second;
+        CUDA_CHECK(cudaSetDevice(d.first));
+        for (auto & e : r.graphs) {
+            CUDA_CHECK(cudaGraphExecDestroy(e.second));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(r.sd));
+        CUDA_CHECK(cudaStreamSynchronize(r.sg[0]));
+        CUDA_CHECK(cudaStreamSynchronize(r.sg[1]));
+        CUDA_CHECK(cudaEventDestroy(r.fork));
+        for (cudaEvent_t e : r.join) {
+            CUDA_CHECK(cudaEventDestroy(e));
+        }
+        for (int i = 0; i < MMMS_I8P_MAXS; ++i) {
+            CUDA_CHECK(cudaEventDestroy(r.ed[i]));
+            CUDA_CHECK(cudaEventDestroy(r.eg[i]));
+        }
+        CUDA_CHECK(cudaStreamDestroy(r.sd));
+        CUDA_CHECK(cudaStreamDestroy(r.sg[0]));
+        CUDA_CHECK(cudaStreamDestroy(r.sg[1]));
+    }
+    CUDA_CHECK(cudaSetDevice(prev));
+    delete cr;
+    ctx->mmms_i8p = nullptr;
 }
 
 // slicing of a matmul that decodes m weight rows (with glu gate and up) of kk values for n columns (RTX 4080 SUPER, harness
@@ -3421,7 +3469,7 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     const mmms_i8p_decode_t dec_kernel = mmms_i8p_decode_kernel(k, k_up);
     GGML_ASSERT(dec_kernel != nullptr);
     const mmms_i8p_cfg cfg = mmms_i8p_pick(glu ? 2*m : m, kk, n);
-    mmms_i8p_res & r = mmms_i8p_resources(id);
+    mmms_i8p_res & r = mmms_i8p_resources(ctx, id);
     std::lock_guard<std::mutex> lock(r.mtx);
 
     cudaStream_t main = ctx.stream();
@@ -3507,7 +3555,7 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     static const bool graphs_env = !getenv("GGML_CUDA_MMMS_INT8_GRAPHS") || atoi(getenv("GGML_CUDA_MMMS_INT8_GRAPHS")) != 0;
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(main, &capture));
-    const bool use_graph = graphs_env && capture == cudaStreamCaptureStatusNone;
+    bool use_graph = graphs_env && capture == cudaStreamCaptureStatusNone;
     std::array<uint64_t, MMMS_I8P_KEY> key = {};
     if (use_graph) {
         uint32_t lim;
@@ -3523,6 +3571,13 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
         if (it != r.graphs.end()) {
             CUDA_CHECK(cudaGraphLaunch(it->second, main));
             return;
+        }
+        if (r.seen.insert(key).second) { // the first time: run it without a graph
+            if (r.seen.size() > MMMS_I8P_SEEN) {
+                r.seen.clear();
+                r.seen.insert(key);
+            }
+            use_graph = false;
         }
     }
 
@@ -3613,27 +3668,50 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     }
 }
 
-// The INT8 path (on by default; GGML_CUDA_MMMS_INT8=0 turns it off): dense MS prompt matmuls (contiguous weights) of more than
-// GGML_CUDA_MMMS_INT8_MIN columns (default 64), on NVIDIA GPUs with int8 mma.m16n8k32 (compute capability 8.0 and newer) and a
-// build for one. Token generation (mat-vec), the small batches (mul_mat_ms_c_small) and MUL_MAT_ID keep their paths; older
-// GPUs and other backends are not affected. Without GGML_CUDA_MMMS_INT8, an explicit request for the opt-in FP8 path
-// (GGML_CUDA_MMMS_FP8=1) or the activation emulation (GGML_CUDA_MMMS_EMU_A8) keeps INT8 off, as before the default changed.
+// The INT8 path: dense MS prompt matmuls (contiguous weights) of more than GGML_CUDA_MMMS_INT8_MIN columns (default 64), on
+// NVIDIA GPUs with int8 mma.m16n8k32 (compute capability 8.0 and newer) and a build for one. Token generation (mat-vec), the
+// small batches (mul_mat_ms_c_small) and MUL_MAT_ID keep their paths; older GPUs and other backends are not affected.
+// It is on by default only on the architectures where it was measured (bit-exact, sanitizer-clean, faster than the A16
+// path): compute capability 8.9 (Ada, e.g. the RTX 40 series) and 12.1 (GB10). Elsewhere (Ampere, Hopper, B200, the RTX 50
+// series, ...) GGML_CUDA_MMMS_INT8=1 turns it on until it has been measured there. B300 (cc 10.3, with its cut INT8
+// throughput) is meant to run MSX8 as FP8 instead, so it stays off unless forced. GGML_CUDA_MMMS_INT8=0 turns it off
+// everywhere. Without GGML_CUDA_MMMS_INT8, an explicit request for the opt-in FP8 path (GGML_CUDA_MMMS_FP8=1) or the activation
+// emulation (GGML_CUDA_MMMS_EMU_A8) keeps INT8 off. The state of each device is logged once.
+static bool mmms_int8_measured(const int cc) {
+    return cc == GGML_CUDA_CC_ADA_LOVELACE || cc == 1210;
+}
 static bool mmms_use_int8(const int id, const int64_t ne11) {
-    static const bool env = [] {
+    static const int env = [] { // -1: the default of the architecture, 0: off, 1: on
         const char * e = getenv("GGML_CUDA_MMMS_INT8");
         if (e != nullptr) {
-            return atoi(e) != 0;
+            return atoi(e) != 0 ? 1 : 0;
         }
         const char * f8  = getenv("GGML_CUDA_MMMS_FP8");
         const char * emu = getenv("GGML_CUDA_MMMS_EMU_A8");
-        return !((f8 != nullptr && atoi(f8) != 0) || (emu != nullptr && atoi(emu) > 0));
+        return (f8 != nullptr && atoi(f8) != 0) || (emu != nullptr && atoi(emu) > 0) ? 0 : -1;
     }();
-    static const int  nmin = getenv("GGML_CUDA_MMMS_INT8_MIN") ? atoi(getenv("GGML_CUDA_MMMS_INT8_MIN")) : 64;
-    if (!env || ne11 <= std::max(nmin, MMMS_SMALL_MAX_COLS)) {
+    static const int nmin = getenv("GGML_CUDA_MMMS_INT8_MIN") ? atoi(getenv("GGML_CUDA_MMMS_INT8_MIN")) : 64;
+    if (env == 0 || ne11 <= std::max(nmin, MMMS_SMALL_MAX_COLS)) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[id].cc;
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+    static std::atomic<int> state[GGML_CUDA_MAX_DEVICES]; // 0: not decided yet, 1: on, 2: off
+    int s = state[id].load(std::memory_order_relaxed);
+    if (s == 0) {
+        const int  cc      = ggml_cuda_info().devices[id].cc;
+        const bool capable = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+            ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+        const bool on      = capable && (env == 1 || mmms_int8_measured(cc));
+        int expected = 0;
+        if (state[id].compare_exchange_strong(expected, on ? 1 : 2) && GGML_CUDA_CC_IS_NVIDIA(cc)) {
+            GGML_LOG_INFO("%s: device %d (compute capability %d.%d): MSX8 INT8 prompt matmuls %s\n", __func__, id, cc/100, (cc%100)/10,
+                !capable ? "not available (needs compute capability 8.0+ and a build for it)" :
+                env == 1 ? "on (GGML_CUDA_MMMS_INT8=1)" :
+                on       ? "on (measured on this architecture; GGML_CUDA_MMMS_INT8=0 turns it off)" :
+                           "off: not measured on this architecture yet (GGML_CUDA_MMMS_INT8=1 turns it on)");
+        }
+        s = state[id].load(std::memory_order_relaxed);
+    }
+    return s == 1;
 }
 
 // the INT8 kernel of a matmul with ne11 columns: GGML_CUDA_MMMS_INT8_KERNEL=1 the simple kernel (128 columns, nwarps 8 or
@@ -3677,31 +3755,70 @@ static std::mutex                  mmms_i8_mutex;
 static std::vector<mmms_i8_scales> mmms_i8_cache;
 static std::atomic<int>            mmms_i8_cache_size{0};
 
+// The range alone identifies the tensors (device and pinned host addresses are unique in the unified address space): device
+// is not compared, as the buffer functions pass the ggml device (a virtual device with GGML_CUDA_DEVICES) and the cache keeps
+// the CUDA device; -1 for host buffers. The caller's current device is restored.
 void ggml_cuda_mmms_i8_forget(const int device, const void * data, const size_t size) {
+    GGML_UNUSED(device);
     if (mmms_i8_cache_size.load() == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(mmms_i8_mutex);
     const char * b = (const char *) data;
     const char * e = b + size;
+    int prev = -1;
     for (size_t i = 0; i < mmms_i8_cache.size();) {
         const mmms_i8_scales & c = mmms_i8_cache[i];
-        if (c.device == device && c.data < e && b < c.data + c.nbytes) {
-            ggml_cuda_set_device(device);
+        if (c.data < e && b < c.data + c.nbytes) {
+            if (prev < 0) {
+                CUDA_CHECK(cudaGetDevice(&prev));
+            }
+            CUDA_CHECK(cudaSetDevice(c.device));
             CUDA_CHECK(cudaFree(c.s));
             mmms_i8_cache.erase(mmms_i8_cache.begin() + i);
         } else {
             ++i;
         }
     }
+    if (prev >= 0) {
+        CUDA_CHECK(cudaSetDevice(prev));
+    }
     mmms_i8_cache_size.store((int) mmms_i8_cache.size());
 }
 
-// The pre-pass runs on a stream of its own and is waited for, so the scales are complete before any use (also when the
-// graph is being captured: the pass is then not part of the graph). The weights are written before the first matmul that
-// reads them; outside of a capture the compute stream is synchronized first (pending asynchronous uploads).
-static const float * mmms_i8_weight_scales(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
+// the row scales of weight tensor w into s (2*nrows floats) on stream
+static void mmms_i8_row_scales_launch(const ggml_tensor * w, float * s, cudaStream_t stream) {
+    const int64_t nrows   = ggml_nrows(w);
+    const int     nblocks = (int) (w->ne[0]/QK_MS);
+    const dim3 grid((unsigned) ((nrows + MMMS_I8_SCALES_NT/WARP_SIZE - 1)/(MMMS_I8_SCALES_NT/WARP_SIZE)));
+    const char * x = (const char *) w->data;
+    switch (w->type) {
+        case GGML_TYPE_MS_C1: mmms_i8_row_scales<1><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
+        case GGML_TYPE_MS_C2: mmms_i8_row_scales<2><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
+        case GGML_TYPE_MS_C3: mmms_i8_row_scales<3><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
+        case GGML_TYPE_MS_C4: mmms_i8_row_scales<4><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
+        case GGML_TYPE_MS_C5: mmms_i8_row_scales<5><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
+        case GGML_TYPE_MS_C6: mmms_i8_row_scales<6><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// The scales of a weight tensor in a model's weight buffer (GGML_BACKEND_BUFFER_USAGE_WEIGHTS: written when the model is
+// loaded) are cached. The pre-pass runs on a stream of its own and is waited for, so the scales are complete before any use
+// (also when the graph is being captured: the pass is then not part of the graph). The weights are written before the first
+// matmul that reads them; outside of a capture the compute stream is synchronized first (pending asynchronous uploads).
+// Any other weight tensor (e.g. the copy of a host weight that the scheduler uploads into the compute buffer at every
+// evaluation with partial offload) gets its scales computed on the compute stream into pool memory (tmp) at every call: the
+// next upload would free a cached array while a captured ggml CUDA graph still reads it.
+static const float * mmms_i8_weight_scales(ggml_backend_cuda_context & ctx, const ggml_tensor * w, ggml_cuda_pool_alloc<float> & tmp) {
     GGML_ASSERT(ggml_is_contiguous(w));
+    if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        float * s = tmp.alloc(2*ggml_nrows(w));
+        mmms_i8_row_scales_launch(w, s, ctx.stream());
+        return s;
+    }
     const int     id     = ggml_cuda_get_device();
     const int64_t nrows  = ggml_nrows(w);
     const size_t  nbytes = ggml_nbytes(w);
@@ -3726,20 +3843,7 @@ static const float * mmms_i8_weight_scales(ggml_backend_cuda_context & ctx, cons
 
     float * s = nullptr;
     CUDA_CHECK(cudaMalloc(&s, 2*nrows*sizeof(float)));
-    const int  nblocks = (int) (w->ne[0]/QK_MS);
-    const dim3 grid((unsigned) ((nrows + MMMS_I8_SCALES_NT/WARP_SIZE - 1)/(MMMS_I8_SCALES_NT/WARP_SIZE)));
-    const char * x = (const char *) w->data;
-    switch (w->type) {
-        case GGML_TYPE_MS_C1: mmms_i8_row_scales<1><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
-        case GGML_TYPE_MS_C2: mmms_i8_row_scales<2><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
-        case GGML_TYPE_MS_C3: mmms_i8_row_scales<3><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
-        case GGML_TYPE_MS_C4: mmms_i8_row_scales<4><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
-        case GGML_TYPE_MS_C5: mmms_i8_row_scales<5><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
-        case GGML_TYPE_MS_C6: mmms_i8_row_scales<6><<<grid, MMMS_I8_SCALES_NT, 0, stream>>>(x, s, nrows, nblocks, w->nb[1]); break;
-        default:
-            GGML_ABORT("fatal error");
-    }
-    CUDA_CHECK(cudaGetLastError());
+    mmms_i8_row_scales_launch(w, s, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     mmms_i8_cache.push_back({id, (const char *) w->data, nbytes, w->type, w->ne[0], nrows, s});
@@ -3795,11 +3899,12 @@ static void ggml_cuda_mul_mat_ms_i8p(ggml_backend_cuda_context & ctx, const ggml
     }
 
     mmms_args a = {};
+    ggml_cuda_pool_alloc<float> w_scale_tmp(ctx.pool()), w_scale_up_tmp(ctx.pool()); // scales not cached (mmms_i8_weight_scales)
     a.x = (const char *) src0->data; a.inv_scale = y_scale; a.dst = (float *) dst->data;
-    a.w_scale = mmms_i8_weight_scales(ctx, src0); a.w_nrows = ggml_nrows(src0);
+    a.w_scale = mmms_i8_weight_scales(ctx, src0, w_scale_tmp); a.w_nrows = ggml_nrows(src0);
     a.x_up = src0_up ? (const char *) src0_up->data : nullptr; a.glu_op = glu_op; a.glu_limit = glu_limit;
     a.s01_up = src0_up ? src0_up->nb[1] : 0;
-    a.w_scale_up = src0_up ? mmms_i8_weight_scales(ctx, src0_up) : nullptr;
+    a.w_scale_up = src0_up ? mmms_i8_weight_scales(ctx, src0_up, w_scale_up_tmp) : nullptr;
     a.ne00 = ne00; a.ne01 = ne01; a.s01 = nb01;
     a.ne1 = ne11; a.ne11_pad = ne11_pad; a.ne12 = 1; a.ne13 = 1; a.r2 = 1; a.r3 = 1;
     a.s1 = nb1/sizeof(float);
@@ -3901,15 +4006,19 @@ static int64_t mmms_i8_fused_max_n(const int id) {
     const double clk = clk_khz > 0 ? clk_khz*1e3 : 2e9;
     const double B   = bw/(prop.multiProcessorCount*clk);
     int64_t n = 0;
-    if (l2 >= ((size_t) 48 << 20) || bw <= 0.0) {
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (cc != 1210) {
+        n = 0; // the fused kernel is the default only where it was measured faster (cc 12.1); elsewhere the pipeline
+    } else if (l2 >= ((size_t) 48 << 20) || bw <= 0.0) {
         n = 0; // the ring stays in L2 (or the bandwidth is unknown): the pipeline, as measured on the RTX 4080 SUPER
     } else {
         n = B <= 3.4 ? 512 : B <= 6.8 ? 256 : 0;
     }
     nmax[id] = n;
-    GGML_LOG_INFO("%s: device %d (%s): L2 %.0f MiB, DRAM %.0f GB/s (%s), %d SMs at %.2f GHz: %.2f bytes per SM cycle -> INT8 "
-        "fused kernel up to n = %lld, pipeline above\n", __func__, id, prop.name, l2/1048576.0, bw*1e-9,
-        measure && l2 < ((size_t) 48 << 20) ? "measured" : "memory clock x bus width", prop.multiProcessorCount, clk*1e-9, B, (long long) n);
+    GGML_LOG_INFO("%s: device %d (%s, cc %d.%d): L2 %.0f MiB, DRAM %.0f GB/s (%s), %d SMs at %.2f GHz: %.2f bytes per SM cycle -> INT8 "
+        "fused kernel up to n = %lld%s, pipeline above\n", __func__, id, prop.name, cc/100, (cc%100)/10, l2/1048576.0, bw*1e-9,
+        measure && l2 < ((size_t) 48 << 20) ? "measured" : "memory clock x bus width", prop.multiProcessorCount, clk*1e-9, B,
+        (long long) n, cc != 1210 ? " (fused by default only on cc 12.1, where it was measured)" : "");
     return n;
 }
 
@@ -3973,11 +4082,12 @@ static void ggml_cuda_mul_mat_ms_i8(ggml_backend_cuda_context & ctx, const ggml_
     }
 
     mmms_args a = {};
+    ggml_cuda_pool_alloc<float> w_scale_tmp(ctx.pool()), w_scale_up_tmp(ctx.pool()); // scales not cached (mmms_i8_weight_scales)
     a.x = (const char *) src0->data; a.y = (const half2 *) yb; a.inv_scale = y_scale; a.dst = (float *) dst->data;
-    a.w_scale = mmms_i8_weight_scales(ctx, src0); a.w_nrows = ggml_nrows(src0);
+    a.w_scale = mmms_i8_weight_scales(ctx, src0, w_scale_tmp); a.w_nrows = ggml_nrows(src0);
     a.x_up = src0_up ? (const char *) src0_up->data : nullptr; a.glu_op = glu_op; a.glu_limit = glu_limit;
     a.s01_up = src0_up ? src0_up->nb[1] : 0; a.s02_up = src0_up ? src0_up->nb[2] : 0; a.s03_up = src0_up ? src0_up->nb[3] : 0;
-    a.w_scale_up = src0_up ? mmms_i8_weight_scales(ctx, src0_up) : nullptr;
+    a.w_scale_up = src0_up ? mmms_i8_weight_scales(ctx, src0_up, w_scale_up_tmp) : nullptr;
     a.ne00 = ne00; a.ne01 = ne01; a.s01 = nb01; a.s02 = nb02; a.s03 = nb03;
     a.ne1 = ne11; a.ne11_pad = ne11_pad; a.ne12 = ne12; a.ne13 = ne13; a.r2 = ne12/ne02; a.r3 = ne13/ne03;
     a.s1 = nb1/sizeof(float); a.s2 = nb2/sizeof(float); a.s3 = nb3/sizeof(float);
@@ -4029,6 +4139,10 @@ static void ggml_cuda_mul_mat_ms_i8(ggml_backend_cuda_context & ctx, const ggml_
 
 void ggml_cuda_mmms_i8_forget(const int device, const void * data, const size_t size) {
     GGML_UNUSED_VARS(device, data, size);
+}
+
+void ggml_cuda_mmms_i8p_release(ggml_backend_cuda_context * ctx) {
+    GGML_UNUSED(ctx);
 }
 
 #endif // defined(MMMS_INT8_AVAILABLE)
