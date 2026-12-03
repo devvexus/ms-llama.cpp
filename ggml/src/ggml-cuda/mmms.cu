@@ -3013,20 +3013,42 @@ static mmms_i8p_res & mmms_i8p_resources(const int id) {
 struct mmms_i8p_cfg {
     bool kslice; int nslices; int nb; int ng;
 };
-static mmms_i8p_cfg mmms_i8p_pick(const int64_t m, const int64_t kk, const int64_t n) {
+// L2 size of a device: the slot sizes above were tuned on a 64 MiB L2 and are scaled by l2/64 MiB (factor 1 on that GPU)
+static int64_t mmms_i8p_l2(const int id) {
+    static int64_t l2[GGML_CUDA_MAX_DEVICES] = {0};
+    if (l2[id] == 0) {
+        int v = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrL2CacheSize, id));
+        l2[id] = v > 0 ? v : ((int64_t) 64 << 20);
+    }
+    return l2[id];
+}
+// GGML_CUDA_MMMS_INT8_SLOT_MB=<MiB> sets the slot size directly (row and K slices) instead of the L2-scaled rule
+static mmms_i8p_cfg mmms_i8p_pick(const int64_t m, const int64_t kk, const int64_t n, const int id) {
     const int64_t nblk  = kk/QK_MS;
     const bool    klong = kk >= 2*m;
+    const int64_t mib   = (int64_t) 1 << 20;
+    const double  f     = (double) mmms_i8p_l2(id) / (double) (64*mib);
+    static const double slot_mb = getenv("GGML_CUDA_MMMS_INT8_SLOT_MB") ? atof(getenv("GGML_CUDA_MMMS_INT8_SLOT_MB")) : 0.0;
     if (klong && n <= 128 && nblk >= 6) {
-        return {true, 6, 2, 2};
+        // K slices of all rows: 6 on a 64 MiB L2; more (smaller slots of m*kk/nks bytes) on a smaller L2
+        const int64_t kslot = slot_mb > 0.0 ? (int64_t) (slot_mb*mib) : (int64_t) ((double) (m*kk/6) * std::min(1.0, f));
+        int nks = 6;
+        while (nks < std::min<int64_t>(nblk, MMMS_I8P_MAXS) && m*kk/nks > kslot) {
+            ++nks;
+        }
+        return {true, nks, 2, 2};
     }
-    const int64_t slot = (int64_t) (n <= 256 ? (klong ? 22 : 11) : (klong ? 11 : 6)) << 20;
+    const int64_t slot = slot_mb > 0.0 ? (int64_t) (slot_mb*mib)
+                                       : (int64_t) ((double) (n <= 256 ? (klong ? 22 : 11) : (klong ? 11 : 6)) * f * (double) mib);
     static const int maxs = getenv("GGML_CUDA_MMMS_INT8_MAXS") ? atoi(getenv("GGML_CUDA_MMMS_INT8_MAXS")) : MMMS_I8P_MAXS;
     const int64_t rows = std::max<int64_t>(128, slot/kk);
     int ns = 4;
     while (ns < std::min(maxs, MMMS_I8P_MAXS) && (int64_t) ns*rows < m) {
         ns *= 2;
     }
-    return {false, ns, n <= 1024 && slot < ((int64_t) 16 << 20) ? 3 : 2, n <= 128 || n >= 1024 ? 2 : 3}; // ring of at most ~33 MiB
+    // ring of at most ~33 MiB on a 64 MiB L2 (scaled by l2/64 MiB elsewhere)
+    return {false, ns, n <= 1024 && slot < (int64_t) (16.0 * f * (double) mib) ? 3 : 2, n <= 128 || n >= 1024 ? 2 : 3};
 }
 
 // a.x (and a.x_up with glu) 2D, a.w_scale(_up), a.dst (2D), a.ne1 columns; y = natural int8 [ne11_pad][ne00], sy its scales
@@ -3038,7 +3060,7 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     const int64_t kk  = a.ne00;
     const int64_t n   = a.ne1;
     const int     nbk = (int) (kk/QK_MS);
-    const mmms_i8p_cfg cfg = mmms_i8p_pick(glu ? 2*m : m, kk, n);
+    const mmms_i8p_cfg cfg = mmms_i8p_pick(glu ? 2*m : m, kk, n, id);
     mmms_i8p_res & r = mmms_i8p_resources(id);
     std::lock_guard<std::mutex> lock(r.mtx);
 
