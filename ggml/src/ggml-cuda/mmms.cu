@@ -3125,7 +3125,7 @@ mmms_i8p_discard(char * __restrict__ p, const int64_t n128) {
 // the GEMMs share the GPU with the decode and scaling passes, and at large n the heuristic's large tiles won under that load
 // (GB10, 27B MS4.3, pipeline: pp512 timed +8 %, pp2048 timed -4 %; RTX 4080 SUPER, 27B MS2.7: timed = heuristic within 0.1 %
 // at pp512, pp1024 and pp2048).
-// Env: GGML_CUDA_MMMS_INT8_LT_TIME=0 (the heuristic's first everywhere), GGML_CUDA_MMMS_INT8_LT_ALGO=<i> (candidate i, at
+// Env: GGML_CUDA_MMMS_INT8_LT_TIME=1 (time; default off: the heuristic's first everywhere), GGML_CUDA_MMMS_INT8_LT_ALGO=<i> (candidate i, at
 // every n; for checks), GGML_CUDA_MMMS_INT8_LT_LOG=1 (print the timings).
 #define MMMS_I8P_TIME_MAX_N    1024
 #define MMMS_I8P_WS            (4u << 20) // cuBLASLt workspace per GEMM stream
@@ -3184,7 +3184,9 @@ static mmms_i8p_gemm mmms_i8p_gemm_plan(ggml_backend_cuda_context & ctx, const i
     static std::mutex                 mtx;
     static std::vector<mmms_i8p_gemm> plans[GGML_CUDA_MAX_DEVICES];
     static std::map<std::array<int64_t, 6>, cublasLtMatmulAlgo_t> classes; // the timed choice per class
-    static const int lt_time = mmms_i8p_lt_env("GGML_CUDA_MMMS_INT8_LT_TIME", 1);
+    // default 0 (the heuristic's first, the same for every process): measured no gain from timing on the RTX 4080 SUPER, and
+    // the timed choice varies between processes; GGML_CUDA_MMMS_INT8_LT_TIME=1 times the candidates of n <= MMMS_I8P_TIME_MAX_N
+    static const int lt_time = mmms_i8p_lt_env("GGML_CUDA_MMMS_INT8_LT_TIME", 0);
     static const int lt_algo = mmms_i8p_lt_env("GGML_CUDA_MMMS_INT8_LT_ALGO", -1);
     static const int lt_log  = mmms_i8p_lt_env("GGML_CUDA_MMMS_INT8_LT_LOG", 0);
     const int id = ggml_cuda_get_device();
