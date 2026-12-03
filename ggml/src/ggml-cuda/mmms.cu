@@ -3563,11 +3563,15 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     };
 
     // replay the graph of this matmul when it was enqueued before with the same pointers and sizes, else capture it
-    // (not while the compute stream is being captured: then the pipeline is part of that graph)
-    static const bool graphs_env = !getenv("GGML_CUDA_MMMS_INT8_GRAPHS") || atoi(getenv("GGML_CUDA_MMMS_INT8_GRAPHS")) != 0;
+    // (not while the compute stream is being captured: then the pipeline is part of that graph). Default on, except on cc 12.1
+    // (GB10 / RTX Spark): there, full 27B KL runs with the pipeline's own graphs showed rare whole-process differences (3/12
+    // processes, all on the pipeline route), none without them (0/12), cause still being isolated. GGML_CUDA_MMMS_INT8_GRAPHS=0/1
+    // overrides.
+    static const int graphs_env = getenv("GGML_CUDA_MMMS_INT8_GRAPHS") ? atoi(getenv("GGML_CUDA_MMMS_INT8_GRAPHS")) : -1;
+    const bool graphs_on = graphs_env >= 0 ? graphs_env != 0 : ggml_cuda_info().devices[id].cc != 1210;
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(main, &capture));
-    bool use_graph = graphs_env && capture == cudaStreamCaptureStatusNone;
+    bool use_graph = graphs_on && capture == cudaStreamCaptureStatusNone;
     std::array<uint64_t, MMMS_I8P_KEY> key = {};
     if (use_graph) {
         uint32_t lim;
