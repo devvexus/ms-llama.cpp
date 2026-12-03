@@ -57,7 +57,10 @@ MSX8 runs MS prompt processing on the GPU's INT8 tensor cores. It covers the den
   | `GGML_CUDA_MMMS_INT8_MIN=<n>` | Batches of more than n tokens use it (default 64). |
   | `GGML_CUDA_MMMS_INT8_FUSED_MAX_N=<n>` | Batches up to n use the fused kernel and larger ones the sliced pipeline. Default: 512 on GB10, 0 elsewhere. |
   | `GGML_CUDA_MMMS_INT8_PIPE=0` | Fused kernel only. |
-  | `GGML_CUDA_MMMS_INT8_GRAPHS=0` | No CUDA graphs inside the pipeline. |
+  | `GGML_CUDA_MMMS_INT8_GRAPHS=0` / `=1` | CUDA graphs inside the pipeline off / on. Default: on, except on cc 12.1. |
+  | `GGML_CUDA_MMMS_INT8_SERIAL=1` / `=0` | Run the pipeline on the compute stream only / on its side streams too. Default: side streams, except on cc 12.1. |
+
+  On cc 12.1 (CUDA 13.4), full-model runs of the multi-stream pipeline showed rare, tiny run-to-run differences (about 1e-5 in perplexity). There it runs on one stream and without its graphs by default. That was measured: identical results in 24/24 runs. It costs up to about 5 % at pp2048 (still +45 % over the A16 path) and nothing at pp1024; batches of 512 tokens or fewer use the fused kernel there.
   | `GGML_CUDA_MMMS_INT8_LT_TIME=1`, `_LT_LOG=1` | cuBLASLt algorithm: time the candidates (default: the heuristic's first) / log the choice. |
 
 - **Memory:** the pipeline needs some extra VRAM for its working buffers (see below). If a model only just fits, lower `-ngl` or set `GGML_CUDA_MMMS_INT8=0`.

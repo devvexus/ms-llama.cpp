@@ -3480,9 +3480,13 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     std::lock_guard<std::mutex> lock(r.mtx);
 
     cudaStream_t main = ctx.stream();
-    // diagnostics: GGML_CUDA_MMMS_INT8_SERIAL=1 runs the decode, GEMMs and scaling of the pipeline all on the compute stream
-    // (no side streams); GGML_CUDA_MMMS_INT8_NO_DISCARD=1 skips the L2 discard of the dead ring slots and int32 sums
-    static const bool serial     = getenv("GGML_CUDA_MMMS_INT8_SERIAL") != nullptr && atoi(getenv("GGML_CUDA_MMMS_INT8_SERIAL")) != 0;
+    // GGML_CUDA_MMMS_INT8_SERIAL=1 runs the decode, GEMMs and scaling of the pipeline all on the compute stream (no side
+    // streams), =0 on the side streams. Default: serial on cc 12.1 (GB10 / RTX Spark, CUDA 13.4): there, full 27B KL runs of the
+    // multi-stream pipeline showed rare whole-process differences (6/24 with the pipeline's graphs, 1/24 without), none serial
+    // (0/24); cause not found yet. GGML_CUDA_MMMS_INT8_NO_DISCARD=1 (diagnostics) skips the L2 discard of the dead ring slots
+    // and int32 sums.
+    static const int  serial_env = getenv("GGML_CUDA_MMMS_INT8_SERIAL") ? atoi(getenv("GGML_CUDA_MMMS_INT8_SERIAL")) : -1;
+    const bool        serial     = serial_env >= 0 ? serial_env != 0 : ggml_cuda_info().devices[id].cc == 1210;
     static const bool no_discard = getenv("GGML_CUDA_MMMS_INT8_NO_DISCARD") != nullptr && atoi(getenv("GGML_CUDA_MMMS_INT8_NO_DISCARD")) != 0;
     cudaStream_t gs[3] = {main, serial ? main : r.sg[0], serial ? main : r.sg[1]};
     cudaStream_t sd    = serial ? main : r.sd;
