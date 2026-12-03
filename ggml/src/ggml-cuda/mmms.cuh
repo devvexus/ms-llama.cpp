@@ -25,3 +25,13 @@ void ggml_cuda_mul_mat_ms_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
 bool ggml_cuda_should_fuse_mul_mat_ms_id(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int cc);
 
 void ggml_cuda_mul_mat_ms_id_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
+
+// drops the INT8 weight scales (GGML_CUDA_MMMS_INT8) of the tensors in [data, data + size) (device memory of device, or pinned
+// host memory with device -1): the memory is written or freed
+void ggml_cuda_mmms_i8_forget(int device, const void * data, size_t size);
+
+// releases the INT8 pipeline resources of a backend context (its streams, events and graphs)
+void ggml_cuda_mmms_i8p_release(ggml_backend_cuda_context * ctx);
+
+// counts a stream capture of the INT8 pipeline with ggml's own (ggml-cuda.cu): +1 before it begins, -1 after it ends
+void ggml_cuda_capture_count(int delta);
