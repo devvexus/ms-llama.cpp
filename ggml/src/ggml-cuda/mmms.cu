@@ -1835,7 +1835,30 @@ static void ggml_cuda_mul_mat_ms_fp8(ggml_backend_cuda_context & ctx, const ggml
     CUDA_CHECK(cudaGetLastError());
 }
 
-// ---- INT8 tensor core path for dense MS prompt matmuls (opt-in: GGML_CUDA_MMMS_INT8=1, LOSSY) ----
+#define MMMS_GLU_MAX_DK 2 // gate/up types of a fused pair: up to MMMS_GLU_MAX_DK bits apart
+
+// the bits per weight k of an MS_C type (0: not MS_C)
+static int mmms_type_bits(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_MS_C1: return 1;
+        case GGML_TYPE_MS_C2: return 2;
+        case GGML_TYPE_MS_C3: return 3;
+        case GGML_TYPE_MS_C4: return 4;
+        case GGML_TYPE_MS_C5: return 5;
+        case GGML_TYPE_MS_C6: return 6;
+        default:              return 0;
+    }
+}
+
+// The INT8 path needs cuBLASLt (CUDA 11.8+, the cublaslt_handle of the context) and sm_80 PTX: NVIDIA CUDA builds only;
+// HIP and MUSA builds get the stubs at the end of the section (INT8 off). GGML_CUDA_NO_MMMS_INT8 compiles it out.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080 && !defined(GGML_CUDA_NO_MMMS_INT8)
+#define MMMS_INT8_AVAILABLE
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080 && !defined(GGML_CUDA_NO_MMMS_INT8)
+
+#if defined(MMMS_INT8_AVAILABLE)
+
+// ---- INT8 tensor core path for dense MS prompt matmuls (on by default, GGML_CUDA_MMMS_INT8=0 turns it off; LOSSY) ----
 // W8A8: int8 x int8 products with int32 sums (mma.m16n8k32.s8, Ampere and newer: twice the FP8 rate with f32 sums on GeForce
 // Ada, four times the f16 rate), one f32 scale per weight row and per column (token):
 //  - weights: w = f16(v*d), the values of the exact path, s_w = max|w| of the row/127 (the true row max of the decoded weights,
@@ -2305,12 +2328,29 @@ static void mul_mat_ms_c_i8_launch(ggml_backend_cuda_context & ctx, mmms_args a)
 //    mma warps arrive, the producers sync before they refill it). barrier.sync / barrier.arrive without .aligned, with the
 //    thread count of both roles: the two roles reach them from different code. No block-wide barrier after the role split;
 //  - each block works through its range of (tile, chunk) iterations as mul_mat_ms_c_i8 does (stream-k parts as int32).
-// glu (gate/up fusion, gate and up of the same type): rows 32*i + 0..15 of the tile are the gate rows 16*i + 0..15 of the
-// output tile (bm/2 rows), rows 32*i + 16..31 the same rows of the up weights, so m tile 0 of an mma warp holds gate sums and
-// m tile 1 the up sums of the same outputs; the tile is written as glu(gate, up) (each as the unfused matmul would write it).
+// glu (gate/up fusion; gate and up may be of different MS types, up to MMMS_GLU_MAX_DK bits apart): rows 32*i + 0..15 of the
+// tile are the gate rows 16*i + 0..15 of the output tile (bm/2 rows), rows 32*i + 16..31 the same rows of the up weights, so
+// m tile 0 of an mma warp holds gate sums and m tile 1 the up sums of the same outputs; the tile is written as glu(gate, up)
+// (each as the unfused matmul would write it). A producer warp is all gate or all up rows and decodes its own type.
 #define MMMS_I8W_NMW  8   // mma warps
 #define MMMS_I8W_NS   3
 #define MMMS_I8W_SROW (MMMS_BK + 16) // bytes per smem row of a stage (the padding avoids ldmatrix bank conflicts)
+
+// Test builds only: -DGGML_CUDA_MMMS_I8W_WATCHDOG=<ms> (at least 100). Each block of mul_mat_ms_c_i8w gets one more warp. If
+// the block makes no progress for <ms> ms of %globaltimer, that warp traps, which aborts the kernel and the process with a
+// CUDA error. A barrier hang in a soak test then ends in an error instead of a wedged GPU (WDDM cannot kill a running
+// kernel). Progress means the chunks done by mma warp 0 plus the worker warps that are done; both are counted in 8 bytes of
+// shared memory after the stages. The watchdog warp takes part in no named barrier; the barrier counts stay those of the
+// worker warps. -DGGML_CUDA_MMMS_I8W_WATCHDOG_TEST_HANG additionally makes the producers of block 0 hang before their last
+// chunk, to test the watchdog itself. Release builds define neither, and the code is then unchanged.
+#if defined(GGML_CUDA_MMMS_I8W_WATCHDOG)
+#if GGML_CUDA_MMMS_I8W_WATCHDOG < 100
+#error "GGML_CUDA_MMMS_I8W_WATCHDOG=<ms>: the no-progress timeout in milliseconds, at least 100"
+#endif
+#define MMMS_I8W_NWD 1 // watchdog warps per block
+#else
+#define MMMS_I8W_NWD 0
+#endif
 
 template <int bm, int rpt>
 static constexpr __host__ __device__ int mmms_i8w_nthreads() {
@@ -2319,7 +2359,7 @@ static constexpr __host__ __device__ int mmms_i8w_nthreads() {
 
 template <int bm, int bn>
 static constexpr size_t mmms_i8w_nbytes_shared() {
-    return (size_t) MMMS_I8W_NS*(bm + bn)*MMMS_I8W_SROW;
+    return (size_t) MMMS_I8W_NS*(bm + bn)*MMMS_I8W_SROW + MMMS_I8W_NWD*8;
 }
 
 static __device__ __forceinline__ void mmms_bar_sync(const int id, const int nthreads) {
@@ -2328,6 +2368,45 @@ static __device__ __forceinline__ void mmms_bar_sync(const int id, const int nth
 static __device__ __forceinline__ void mmms_bar_arrive(const int id, const int nthreads) {
     asm volatile("barrier.arrive %0, %1;" : : "r"(id), "r"(nthreads) : "memory");
 }
+
+#if defined(GGML_CUDA_MMMS_I8W_WATCHDOG)
+static __device__ __forceinline__ unsigned int mmms_wd_load(const unsigned int addr) {
+    unsigned int v;
+    asm volatile("ld.volatile.shared.u32 %0, [%1];" : "=r"(v) : "r"(addr) : "memory");
+    return v;
+}
+// lane 0 of a worker warp: one more chunk (mma warp 0) or one more warp done
+static __device__ __forceinline__ void mmms_wd_add(const unsigned int addr) {
+    asm volatile("red.shared.add.u32 [%0], 1;" : : "r"(addr) : "memory");
+}
+// the watchdog warp (lane 0 watches): returns once nw worker warps are done, traps after GGML_CUDA_MMMS_I8W_WATCHDOG ms
+// without progress. sW: [0] chunks done by mma warp 0, [1] worker warps done.
+static __device__ void mmms_i8w_watchdog(const unsigned int sW, const unsigned int nw) {
+    if (threadIdx.x % WARP_SIZE != 0) {
+        return;
+    }
+    unsigned int prog = 0xFFFFFFFFu;
+    uint64_t t0 = 0;
+    for (;;) {
+        const unsigned int done = mmms_wd_load(sW + 4);
+        if (done >= nw) {
+            return;
+        }
+        const unsigned int p = mmms_wd_load(sW) + done;
+        uint64_t now;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        if (p != prog) {
+            prog = p;
+            t0   = now;
+        } else if (now - t0 > (uint64_t) GGML_CUDA_MMMS_I8W_WATCHDOG*1000000ull) {
+            printf("mul_mat_ms_c_i8w watchdog: block %d made no progress for %d ms (chunks %u, warps done %u of %u), trap\n",
+                (int) blockIdx.x, (int) GGML_CUDA_MMMS_I8W_WATCHDOG, mmms_wd_load(sW), done, nw);
+            __trap();
+        }
+        __nanosleep(100000);
+    }
+}
+#endif // defined(GGML_CUDA_MMMS_I8W_WATCHDOG)
 
 // the part slot of value l of n tile j, m tile mi of mma warp w (stream-k parts of mul_mat_ms_c_i8w)
 template <int ntn>
@@ -2378,11 +2457,178 @@ static __device__ __forceinline__ void mmms_i8w_store(const mmms_args & a, const
     }
 }
 
+// the producer warps of mul_mat_ms_c_i8w for weights of MS type k (with glu: the gate or the up rows of the tile, each of its
+// own type): decode A, copy B. Chunk q (iteration it0 + q) goes to stage q % NS; the y8 tile of chunk q + 1 is copied while
+// chunk q is decoded (its stage is free once the mma warps are done with chunk q + 1 - NS). p: the producer thread;
+// xb, s01b, s02b, s03b, wsc: the weights of its row (a.x or a.x_up), their strides and scales.
 template <int k, int bm, int bn, int rpt, bool glu>
-static __global__ void __launch_bounds__(mmms_i8w_nthreads<bm, rpt>(), 1)
-mul_mat_ms_c_i8w(const mmms_args a) {
+static __device__ __forceinline__ void mmms_i8w_producer(const mmms_args & a, const unsigned int sA, const unsigned int sB, const int p,
+        const int64_t it0, const int64_t nq, const char * __restrict__ xb, const int64_t s01b, const int64_t s02b, const int64_t s03b,
+        const float * __restrict__ wsc) {
 #if defined(AMPERE_MMA_AVAILABLE)
     using bl = mmms_block<k>;
+    constexpr int nmw  = MMMS_I8W_NMW;
+    constexpr int nt   = mmms_i8w_nthreads<bm, rpt>();
+    constexpr int npt  = nt - nmw*WARP_SIZE;   // producer threads
+    constexpr int tpr  = 4/rpt;                // producer threads per row
+    constexpr int cpb  = QK_MS/MMMS_BK;
+    constexpr int sa   = bm*MMMS_I8W_SROW;     // bytes of an A stage
+    constexpr int sb   = bn*MMMS_I8W_SROW;     // bytes of a B stage
+    constexpr int npieces = bn*MMMS_BK/16;     // 16 byte pieces of a y8 tile
+    constexpr int bmo  = glu ? bm/2 : bm;      // output rows of the tile
+
+    const int nchunks = a.ne00/MMMS_BK;
+    const int row  = p / tpr;               // row of the tile
+    const int t0   = (p % tpr)*rpt;         // first run
+    const int orow = glu ? (row/32)*16 + row % 16 : row; // output row within the tile
+    const char * y8 = (const char *) a.y;
+
+    // the y8 tile of the copy position (tile tc, chunk kcc), tile-major; advanced chunk by chunk (no division per chunk)
+    int tc  = it0 / nchunks;
+    int kcc = it0 % nchunks;
+    const char * yc = nullptr;
+    auto y_tile = [&]() {
+        const int tnq = tc % a.ntiles_n;
+        const int izq = tc / (a.ntiles_n*a.ntiles_m);
+        yc = y8 + ((int64_t) izq*a.ne11_pad + tnq*bn)*a.ne00 + (int64_t) kcc*bn*MMMS_BK;
+    };
+    auto copy_y = [&](const int stage) {
+        const unsigned int dB = sB + stage*sb;
+#pragma unroll
+        for (int i = 0; i < npieces/npt; ++i) {
+            const int pc = i*npt + p;
+            mmms_copy_16<true>(dB + (pc/4)*MMMS_I8W_SROW + 16*(pc%4), yc + 16*pc);
+        }
+        yc += bn*MMMS_BK;
+        if (++kcc == nchunks) {
+            kcc = 0;
+            tc++;
+            y_tile();
+        }
+    };
+    y_tile();
+    copy_y(0);
+    mmms_cp_async_commit();
+    int td = it0 / nchunks; // decode position (tile td, chunk kc)
+    int kc = it0 % nchunks;
+    int stq = 0;            // stage of chunk q
+
+    const char * xr = nullptr;
+    float sw = 0.0f;
+    float rw = 0.0f;
+    uint32_t w[rpt][bl::nwl];
+    half2 d;
+    auto load_words = [&](const int kc) {
+        const int ib = kc / cpb;
+        const int c  = kc % cpb;
+#pragma unroll
+        for (int i = 0; i < rpt; ++i) {
+            mmms_load_words<k>(xr, ib, c, t0 + i, w[i]);
+        }
+        d = mmms_load_d(xr, ib, bl::bs);
+    };
+
+    for (int64_t q = 0; q < nq; ++q) {
+#if defined(GGML_CUDA_MMMS_I8W_WATCHDOG) && defined(GGML_CUDA_MMMS_I8W_WATCHDOG_TEST_HANG)
+        if (blockIdx.x == 0 && q + 1 == nq) {
+            for (;;) {
+                __nanosleep(1000000); // the forced hang: chunk nq - 1 of block 0 never arrives
+            }
+        }
+#endif
+        if (q == 0 || kc == 0) {
+            const int tile = td;
+            const int tm   = (tile / a.ntiles_n) % a.ntiles_m;
+            const int iz   = tile / (a.ntiles_n*a.ntiles_m);
+            const int i12  = iz % a.ne12;
+            const int i13  = iz / a.ne12;
+            xr = xb + (i13/a.r3)*s03b + (i12/a.r2)*s02b + min(tm*bmo + orow, a.ne01 - 1)*s01b;
+            const int64_t r = (xr - xb)/s01b; // weight row (contiguous weights)
+            sw = wsc[r];
+            rw = wsc[a.w_nrows + r];
+            load_words(kc);
+        }
+
+        const int stn = stq + 1 == MMMS_I8W_NS ? 0 : stq + 1; // stage of chunk q + 1
+        if (q + 1 < nq) {
+            if (q + 1 >= MMMS_I8W_NS) {
+                mmms_bar_sync(1 + MMMS_I8W_NS + stn, nt); // the mma warps are done with chunk q + 1 - NS
+            }
+            copy_y(stn);
+        }
+        mmms_cp_async_commit();
+
+        uint32_t wn_[rpt][bl::nwn];
+#pragma unroll
+        for (int i = 0; i < rpt; ++i) {
+            mmms_prep<k>(w[i], kc % cpb, t0 + i, wn_[i]);
+        }
+        const half2 dc = d;
+        if (kc + 1 < nchunks && q + 1 < nq) {
+            load_words(kc + 1);
+        }
+
+        // the weights straight-line (independent chains), the exact rounding only for a chunk with a near tie
+        uint32_t f[rpt][8]; // [run][2*step + half]
+        uint32_t o[4][rpt]; // [step][run]
+        float dmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < rpt; ++i) {
+            static_for<0, 4>([&](auto s_) {
+                constexpr int s = decltype(s_)::value;
+                mmms_decode_step<k, s>(wn_[i], dc, f[i][2*s + 0], f[i][2*s + 1]);
+            });
+        }
+#pragma unroll
+        for (int i = 0; i < rpt; ++i) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                o[s][i] = mmms_i8x4_fast(f[i][2*s + 0], f[i][2*s + 1], rw, dmax);
+            }
+        }
+        if (dmax > MMMS_I8_NEAR) {
+#pragma unroll
+            for (int i = 0; i < rpt; ++i) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    o[s][i] = mmms_i8x4_exact(f[i][2*s + 0], f[i][2*s + 1], sw);
+                }
+            }
+        }
+        const int st = stq;
+        const unsigned int dA = sA + st*sa + row*MMMS_I8W_SROW + 4*t0;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if constexpr (rpt == 4) {
+                asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};"
+                    : : "r"(dA + 16*s), "r"(o[s][0]), "r"(o[s][1]), "r"(o[s][2]), "r"(o[s][3]) : "memory");
+            } else if constexpr (rpt == 2) {
+                asm volatile("st.shared.v2.u32 [%0], {%1, %2};" : : "r"(dA + 16*s), "r"(o[s][0]), "r"(o[s][1]) : "memory");
+            } else {
+                asm volatile("st.shared.u32 [%0], %1;" : : "r"(dA + 16*s), "r"(o[s][0]) : "memory");
+            }
+        }
+        mmms_cp_async_wait<1>(); // the y8 tile of chunk q (the copy of chunk q + 1 may still run)
+        mmms_bar_arrive(1 + st, nt); // chunk q is in stage st
+        stq = stn;
+        if (++kc == nchunks) {
+            kc = 0;
+            td++;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(a, sA, sB, p, it0, nq, xb, s01b, s02b, s03b, wsc);
+    NO_DEVICE_CODE;
+#endif // defined(AMPERE_MMA_AVAILABLE)
+}
+
+// k_up: the MS type of the up weights with glu (gate and up of different types: the gate and the up producer warps decode
+// their own type; the barriers and the mma warps do not depend on it), 0 without glu
+template <int k, int bm, int bn, int rpt, int k_up>
+static __global__ void __launch_bounds__(mmms_i8w_nthreads<bm, rpt>() + MMMS_I8W_NWD*WARP_SIZE, 1)
+mul_mat_ms_c_i8w(const mmms_args a) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    constexpr bool glu = k_up != 0;
     constexpr int nmw  = MMMS_I8W_NMW;
     constexpr int wmw  = bm/32;                // mma warps along m
     constexpr int wnw  = nmw/wmw;              // mma warps along n
@@ -2391,11 +2637,9 @@ mul_mat_ms_c_i8w(const mmms_args a) {
     constexpr int tpr  = 4/rpt;                // producer threads per row
     constexpr int wtn  = bn/wnw;               // columns per mma warp
     constexpr int ntn  = wtn/8;                // n8 tiles per mma warp
-    constexpr int cpb  = QK_MS/MMMS_BK;
     constexpr int sa   = bm*MMMS_I8W_SROW;     // bytes of an A stage
     constexpr int sb   = bn*MMMS_I8W_SROW;     // bytes of a B stage
     constexpr int npieces = bn*MMMS_BK/16;     // 16 byte pieces of a y8 tile
-    constexpr int bmo  = glu ? bm/2 : bm;      // output rows of the tile
     static_assert(wmw*wnw == nmw && ntn % 2 == 0 && npieces % npt == 0 && npt == bm*tpr, "bad tile");
     static_assert(!glu || tpr*16 % WARP_SIZE == 0, "glu: a producer warp is all gate or all up");
 
@@ -2412,147 +2656,33 @@ mul_mat_ms_c_i8w(const mmms_args a) {
     const int64_t it_end  = mmms_it_begin(blockIdx.x + 1, total, a.nblocks);
     const int64_t nq      = it_end - it0; // chunks of this block
 
-    const char * y8 = (const char *) a.y;
+#if defined(GGML_CUDA_MMMS_I8W_WATCHDOG)
+    const unsigned int sW = sB + MMMS_I8W_NS*sb; // the watchdog words
+    if (threadIdx.x < 2) {
+        asm volatile("st.shared.u32 [%0], 0;" : : "r"(sW + 4*threadIdx.x) : "memory");
+    }
+    __syncthreads(); // all warps incl. the watchdog, before the role split
+    if (warp == nt/WARP_SIZE) {
+        mmms_i8w_watchdog(sW, nt/WARP_SIZE);
+        return;
+    }
+#define MMMS_I8W_WD_DONE() do { __syncwarp(); if (lane == 0) { mmms_wd_add(sW + 4); } } while (0)
+#else
+#define MMMS_I8W_WD_DONE() do { } while (0)
+#endif
 
     if (warp >= nmw) {
-        // ---- producers: decode A, copy B. Chunk q (iteration it0 + q) goes to stage q % NS; the y8 tile of chunk q + 1 is
-        // copied while chunk q is decoded (its stage is free once the mma warps are done with chunk q + 1 - NS).
-        const int p   = threadIdx.x - nmw*WARP_SIZE;
-        const int row = p / tpr;               // row of the tile
-        const int t0  = (p % tpr)*rpt;         // first run
-        const bool up   = glu && row % 32 >= 16;
-        const int  orow = glu ? (row/32)*16 + row % 16 : row; // output row within the tile
-        const char *  xb   = up ? a.x_up       : a.x;
-        const int64_t s01b = up ? a.s01_up     : a.s01;
-        const int64_t s02b = up ? a.s02_up     : a.s02;
-        const int64_t s03b = up ? a.s03_up     : a.s03;
-        const float * wsc  = up ? a.w_scale_up : a.w_scale;
-        // the y8 tile of the copy position (tile tc, chunk kcc), tile-major; advanced chunk by chunk (no division per chunk)
-        int tc  = it0 / nchunks;
-        int kcc = it0 % nchunks;
-        const char * yc = nullptr;
-        auto y_tile = [&]() {
-            const int tnq = tc % a.ntiles_n;
-            const int izq = tc / (a.ntiles_n*a.ntiles_m);
-            yc = y8 + ((int64_t) izq*a.ne11_pad + tnq*bn)*a.ne00 + (int64_t) kcc*bn*MMMS_BK;
-        };
-        auto copy_y = [&](const int stage) {
-            const unsigned int dB = sB + stage*sb;
-#pragma unroll
-            for (int i = 0; i < npieces/npt; ++i) {
-                const int pc = i*npt + p;
-                mmms_copy_16<true>(dB + (pc/4)*MMMS_I8W_SROW + 16*(pc%4), yc + 16*pc);
-            }
-            yc += bn*MMMS_BK;
-            if (++kcc == nchunks) {
-                kcc = 0;
-                tc++;
-                y_tile();
-            }
-        };
-        y_tile();
-        copy_y(0);
-        mmms_cp_async_commit();
-        int td = it0 / nchunks; // decode position (tile td, chunk kc)
-        int kc = it0 % nchunks;
-        int stq = 0;            // stage of chunk q
-
-        const char * xr = nullptr;
-        float sw = 0.0f;
-        float rw = 0.0f;
-        uint32_t w[rpt][bl::nwl];
-        half2 d;
-        auto load_words = [&](const int kc) {
-            const int ib = kc / cpb;
-            const int c  = kc % cpb;
-#pragma unroll
-            for (int i = 0; i < rpt; ++i) {
-                mmms_load_words<k>(xr, ib, c, t0 + i, w[i]);
-            }
-            d = mmms_load_d(xr, ib, bl::bs);
-        };
-
-        for (int64_t q = 0; q < nq; ++q) {
-            if (q == 0 || kc == 0) {
-                const int tile = td;
-                const int tm   = (tile / a.ntiles_n) % a.ntiles_m;
-                const int iz   = tile / (a.ntiles_n*a.ntiles_m);
-                const int i12  = iz % a.ne12;
-                const int i13  = iz / a.ne12;
-                xr = xb + (i13/a.r3)*s03b + (i12/a.r2)*s02b + min(tm*bmo + orow, a.ne01 - 1)*s01b;
-                const int64_t r = (xr - xb)/s01b; // weight row (contiguous weights)
-                sw = wsc[r];
-                rw = wsc[a.w_nrows + r];
-                load_words(kc);
-            }
-
-            const int stn = stq + 1 == MMMS_I8W_NS ? 0 : stq + 1; // stage of chunk q + 1
-            if (q + 1 < nq) {
-                if (q + 1 >= MMMS_I8W_NS) {
-                    mmms_bar_sync(1 + MMMS_I8W_NS + stn, nt); // the mma warps are done with chunk q + 1 - NS
-                }
-                copy_y(stn);
-            }
-            mmms_cp_async_commit();
-
-            uint32_t wn_[rpt][bl::nwn];
-#pragma unroll
-            for (int i = 0; i < rpt; ++i) {
-                mmms_prep<k>(w[i], kc % cpb, t0 + i, wn_[i]);
-            }
-            const half2 dc = d;
-            if (kc + 1 < nchunks && q + 1 < nq) {
-                load_words(kc + 1);
-            }
-
-            // the weights straight-line (independent chains), the exact rounding only for a chunk with a near tie
-            uint32_t f[rpt][8]; // [run][2*step + half]
-            uint32_t o[4][rpt]; // [step][run]
-            float dmax = 0.0f;
-#pragma unroll
-            for (int i = 0; i < rpt; ++i) {
-                static_for<0, 4>([&](auto s_) {
-                    constexpr int s = decltype(s_)::value;
-                    mmms_decode_step<k, s>(wn_[i], dc, f[i][2*s + 0], f[i][2*s + 1]);
-                });
-            }
-#pragma unroll
-            for (int i = 0; i < rpt; ++i) {
-#pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    o[s][i] = mmms_i8x4_fast(f[i][2*s + 0], f[i][2*s + 1], rw, dmax);
-                }
-            }
-            if (dmax > MMMS_I8_NEAR) {
-#pragma unroll
-                for (int i = 0; i < rpt; ++i) {
-#pragma unroll
-                    for (int s = 0; s < 4; ++s) {
-                        o[s][i] = mmms_i8x4_exact(f[i][2*s + 0], f[i][2*s + 1], sw);
-                    }
-                }
-            }
-            const int st = stq;
-            const unsigned int dA = sA + st*sa + row*MMMS_I8W_SROW + 4*t0;
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                if constexpr (rpt == 4) {
-                    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};"
-                        : : "r"(dA + 16*s), "r"(o[s][0]), "r"(o[s][1]), "r"(o[s][2]), "r"(o[s][3]) : "memory");
-                } else if constexpr (rpt == 2) {
-                    asm volatile("st.shared.v2.u32 [%0], {%1, %2};" : : "r"(dA + 16*s), "r"(o[s][0]), "r"(o[s][1]) : "memory");
-                } else {
-                    asm volatile("st.shared.u32 [%0], %1;" : : "r"(dA + 16*s), "r"(o[s][0]) : "memory");
-                }
-            }
-            mmms_cp_async_wait<1>(); // the y8 tile of chunk q (the copy of chunk q + 1 may still run)
-            mmms_bar_arrive(1 + st, nt); // chunk q is in stage st
-            stq = stn;
-            if (++kc == nchunks) {
-                kc = 0;
-                td++;
+        // ---- producers (with glu: rows 32*i + 16..31 of the tile are up rows)
+        const int p = threadIdx.x - nmw*WARP_SIZE;
+        if constexpr (glu) {
+            if ((p / tpr) % 32 >= 16) {
+                mmms_i8w_producer<k_up, bm, bn, rpt, glu>(a, sA, sB, p, it0, nq, a.x_up, a.s01_up, a.s02_up, a.s03_up, a.w_scale_up);
+                MMMS_I8W_WD_DONE();
+                return;
             }
         }
+        mmms_i8w_producer<k, bm, bn, rpt, glu>(a, sA, sB, p, it0, nq, a.x, a.s01, a.s02, a.s03, a.w_scale);
+        MMMS_I8W_WD_DONE();
         return;
     }
 
@@ -2611,6 +2741,11 @@ mul_mat_ms_c_i8w(const mmms_args a) {
             if (q + MMMS_I8W_NS < nq) {
                 mmms_bar_arrive(1 + MMMS_I8W_NS + st, nt); // stage st may be refilled
             }
+#if defined(GGML_CUDA_MMMS_I8W_WATCHDOG)
+            if (threadIdx.x == 0) {
+                mmms_wd_add(sW);
+            }
+#endif
         }
 
         if (kc0 == 0 && kc1 == nchunks) {
@@ -2631,6 +2766,8 @@ mul_mat_ms_c_i8w(const mmms_args a) {
         it += kc1 - kc0;
         seg++;
     }
+    MMMS_I8W_WD_DONE();
+#undef MMMS_I8W_WD_DONE
 #else
     GGML_UNUSED(a);
     NO_DEVICE_CODE;
@@ -2700,12 +2837,14 @@ mul_mat_ms_c_i8w_fixup(const mmms_args a) {
     mmms_i8w_store<bm, bn, ntn, glu>(a, acc, tm, tn, iz, wm, wnn, g, t);
 }
 
-template <int k, int bm, int bn, int rpt, bool glu = false>
+// k_up: the type of a.x_up with glu (gate/up fusion), 0 without
+template <int k, int bm, int bn, int rpt, int k_up = 0>
 static void mul_mat_ms_c_i8w_launch(ggml_backend_cuda_context & ctx, mmms_args a) {
+    constexpr bool glu = k_up != 0;
     cudaStream_t stream = ctx.stream();
     constexpr size_t nbytes_shared = mmms_i8w_nbytes_shared<bm, bn>();
-    constexpr int    nt            = mmms_i8w_nthreads<bm, rpt>();
-    auto kernel = mul_mat_ms_c_i8w<k, bm, bn, rpt, glu>;
+    constexpr int    nt            = mmms_i8w_nthreads<bm, rpt>() + MMMS_I8W_NWD*WARP_SIZE; // threads per block
+    auto kernel = mul_mat_ms_c_i8w<k, bm, bn, rpt, k_up>;
     CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes_shared);
 
     const int id = ggml_cuda_get_device();
@@ -2751,14 +2890,70 @@ static void mul_mat_ms_c_i8w_launch(ggml_backend_cuda_context & ctx, mmms_args a
 #define MMMS_I8P_UNR     2
 #define MMMS_I8P_MAXS    64   // slices per matmul (event pool)
 
+// one task of mmms_i8p_decode: nu (<= MMMS_I8P_UNR) MS blocks of type k from xr (one row, MS block jb of the slice) -> orow
+// (lane 4c + t: run t of chunk c of each block, one 16-byte store per block); sw, rw: s_w and 1/s_w of the row
+template <int k>
+static __device__ __forceinline__ void mmms_i8p_decode_task(const char * __restrict__ xr, const float sw, const float rw,
+        uint4 * orow, const int nu, const int c, const int t, const uint64_t pol_ld, const uint64_t pol_st) {
+    using bl = mmms_block<k>;
+    constexpr int UNR = MMMS_I8P_UNR;
+    const int b0w = (32 - GGML_MS_L + k*(c*MMMS_BK + 16*t))/32; // first code word of the run
+    uint32_t w[UNR][bl::nwl];
+    half2 d[UNR];
+#pragma unroll
+    for (int u = 0; u < UNR; ++u) {
+        if (u < nu) {
+            const uint32_t * wp = (const uint32_t *) (xr + (int64_t) u*bl::bs);
+#pragma unroll
+            for (int i = 0; i < bl::nwl; ++i) {
+                asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
+                    : "=r"(w[u][i]) : "l"(wp + min(b0w + i, bl::wmax)), "l"(pol_ld));
+            }
+            uint32_t w0;
+            asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.u32 %0, [%1], %2;" : "=r"(w0) : "l"(wp), "l"(pol_ld));
+            const uint32_t d2 = __byte_perm(w0, 0, 0x1010);
+            d[u] = *(const half2 *) &d2;
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < UNR; ++u) {
+        if (u >= nu) {
+            break;
+        }
+        uint32_t wn[bl::nwn];
+        mmms_prep<k>(w[u], c, t, wn);
+        uint32_t f[8];
+        uint32_t o[4];
+        float dmax = 0.0f;
+        static_for<0, 4>([&](auto s_) {
+            constexpr int s = decltype(s_)::value;
+            mmms_decode_step<k, s>(wn, d[u], f[2*s + 0], f[2*s + 1]);
+            o[s] = mmms_i8x4_fast(f[2*s + 0], f[2*s + 1], rw, dmax);
+        });
+        if (dmax > MMMS_I8_NEAR) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                o[s] = mmms_i8x4_exact(f[2*s + 0], f[2*s + 1], sw);
+            }
+        }
+        asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1, %2, %3, %4}, %5;"
+            : : "l"(orow + u*(QK_MS/16)), "r"(o[0]), "r"(o[1]), "r"(o[2]), "r"(o[3]), "l"(pol_st) : "memory");
+    }
+}
+
 // rows r0 .. r0 + rows - 1 (with glu: then the same rows of x_up), MS blocks ib0 .. ib0 + nbs - 1 -> int8 out[R][k] (ld ldo);
 // one warp per (row, MMMS_I8P_UNR blocks), lane 4c + t: run t of chunk c (16 weights, one 16-byte store). L2 policies: the
 // code words are read once (evict first), the decoded slot is read by the GEMM next (evict last).
-template <int k, bool glu>
-static __global__ void __launch_bounds__(MMMS_I8P_NT)
+// k_up: the MS type of x_up with glu (gate and up may differ: each half of the slot is decoded with its own type, scales and
+// row stride; a warp is all gate or all up), 0 without glu. Blocks per SM (registers): plain k <= 4 and same-type glu k <= 5:
+// 6 (40, the occupancy of checkpoint 4's kernel); mixed pairs with a 6-bit side: 4 (64); the rest: 5 (48); no spills.
+template <int k, int k_up>
+static __global__ void __launch_bounds__(MMMS_I8P_NT,
+    (k_up == 0 && k <= 4) || (k_up == k && k <= 5) ? 6 : k_up != 0 && k_up != k && (k == 6 || k_up == 6) ? 4 : 5)
 mmms_i8p_decode(const mmms_args a, int8_t * __restrict__ out, const int r0, const int rows, const int ib0, const int nbs, const int64_t ldo) {
-    using bl = mmms_block<k>;
-    constexpr int UNR = MMMS_I8P_UNR;
+#if defined(AMPERE_MMA_AVAILABLE) // createpolicy, the L2 cache hints: sm_80 PTX
+    constexpr bool glu = k_up != 0;
+    constexpr int  UNR = MMMS_I8P_UNR;
     const int lane = threadIdx.x % WARP_SIZE;
     const int c    = lane / 4;
     const int t    = lane % 4;
@@ -2768,59 +2963,54 @@ mmms_i8p_decode(const mmms_args a, int8_t * __restrict__ out, const int r0, cons
     uint64_t pol_st;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ld));
     asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_st));
-    const int b0w = (32 - GGML_MS_L + k*(c*MMMS_BK + 16*t))/32; // first code word of the run
     for (int64_t task = (int64_t) blockIdx.x*(MMMS_I8P_NT/WARP_SIZE) + threadIdx.x/WARP_SIZE; task < ntask;
             task += (int64_t) gridDim.x*(MMMS_I8P_NT/WARP_SIZE)) {
         const int  R    = (int) (task / ntr);
         const int  jb   = (int) (task % ntr)*UNR;
+        const int  nu   = min(UNR, nbs - jb);
         const bool up   = glu && R >= rows;
         const int  wrow = r0 + (up ? R - rows : R);
-        const char *  xr  = (up ? a.x_up : a.x) + (int64_t) wrow*(up ? a.s01_up : a.s01) + (int64_t) (ib0 + jb)*bl::bs;
-        const float * wsc = up ? a.w_scale_up : a.w_scale;
-        const float sw = wsc[wrow];
-        const float rw = wsc[a.w_nrows + wrow];
         uint4 * orow = (uint4 *) (out + (int64_t) R*ldo + (int64_t) jb*QK_MS) + c*(MMMS_BK/16) + t;
-        uint32_t w[UNR][bl::nwl];
-        half2 d[UNR];
-#pragma unroll
-        for (int u = 0; u < UNR; ++u) {
-            if (jb + u < nbs) {
-                const uint32_t * wp = (const uint32_t *) (xr + (int64_t) u*bl::bs);
-#pragma unroll
-                for (int i = 0; i < bl::nwl; ++i) {
-                    asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
-                        : "=r"(w[u][i]) : "l"(wp + min(b0w + i, bl::wmax)), "l"(pol_ld));
-                }
-                uint32_t w0;
-                asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.u32 %0, [%1], %2;" : "=r"(w0) : "l"(wp), "l"(pol_ld));
-                const uint32_t d2 = __byte_perm(w0, 0, 0x1010);
-                d[u] = *(const half2 *) &d2;
+        if constexpr (glu) {
+            if (up) {
+                const char * xr = a.x_up + (int64_t) wrow*a.s01_up + (int64_t) (ib0 + jb)*mmms_block<k_up>::bs;
+                mmms_i8p_decode_task<k_up>(xr, a.w_scale_up[wrow], a.w_scale_up[a.w_nrows + wrow], orow, nu, c, t, pol_ld, pol_st);
+                continue;
             }
         }
-#pragma unroll
-        for (int u = 0; u < UNR; ++u) {
-            if (jb + u >= nbs) {
-                break;
-            }
-            uint32_t wn[bl::nwn];
-            mmms_prep<k>(w[u], c, t, wn);
-            uint32_t f[8];
-            uint32_t o[4];
-            float dmax = 0.0f;
-            static_for<0, 4>([&](auto s_) {
-                constexpr int s = decltype(s_)::value;
-                mmms_decode_step<k, s>(wn, d[u], f[2*s + 0], f[2*s + 1]);
-                o[s] = mmms_i8x4_fast(f[2*s + 0], f[2*s + 1], rw, dmax);
-            });
-            if (dmax > MMMS_I8_NEAR) {
-#pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    o[s] = mmms_i8x4_exact(f[2*s + 0], f[2*s + 1], sw);
-                }
-            }
-            asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1, %2, %3, %4}, %5;"
-                : : "l"(orow + u*(QK_MS/16)), "r"(o[0]), "r"(o[1]), "r"(o[2]), "r"(o[3]), "l"(pol_st) : "memory");
-        }
+        const char * xr = a.x + (int64_t) wrow*a.s01 + (int64_t) (ib0 + jb)*mmms_block<k>::bs;
+        mmms_i8p_decode_task<k>(xr, a.w_scale[wrow], a.w_scale[a.w_nrows + wrow], orow, nu, c, t, pol_ld, pol_st);
+    }
+#else
+    GGML_UNUSED_VARS(a, out, r0, rows, ib0, nbs, ldo);
+    NO_DEVICE_CODE;
+#endif // defined(AMPERE_MMA_AVAILABLE)
+}
+
+// the decode kernel of a (gate type k, up type k_up) pair, k_up = 0 without glu; nullptr if the pair is not instantiated
+typedef void (*mmms_i8p_decode_t)(const mmms_args, int8_t *, const int, const int, const int, const int, const int64_t);
+template <int k>
+static mmms_i8p_decode_t mmms_i8p_decode_kernel_k(const int k_up) {
+#define MMMS_I8P_DEC_CASE(ku_) \
+    if constexpr (ku_ == 0 || (ku_ >= k - MMMS_GLU_MAX_DK && ku_ <= k + MMMS_GLU_MAX_DK)) { \
+        if (k_up == ku_) { \
+            return mmms_i8p_decode<k, ku_>; \
+        } \
+    }
+    MMMS_I8P_DEC_CASE(0) MMMS_I8P_DEC_CASE(1) MMMS_I8P_DEC_CASE(2) MMMS_I8P_DEC_CASE(3) MMMS_I8P_DEC_CASE(4) MMMS_I8P_DEC_CASE(5)
+    MMMS_I8P_DEC_CASE(6)
+#undef MMMS_I8P_DEC_CASE
+    return nullptr;
+}
+static mmms_i8p_decode_t mmms_i8p_decode_kernel(const int k, const int k_up) {
+    switch (k) {
+        case 1: return mmms_i8p_decode_kernel_k<1>(k_up);
+        case 2: return mmms_i8p_decode_kernel_k<2>(k_up);
+        case 3: return mmms_i8p_decode_kernel_k<3>(k_up);
+        case 4: return mmms_i8p_decode_kernel_k<4>(k_up);
+        case 5: return mmms_i8p_decode_kernel_k<5>(k_up);
+        case 6: return mmms_i8p_decode_kernel_k<6>(k_up);
+        default: return nullptr;
     }
 }
 
@@ -2910,60 +3100,236 @@ mmms_i8p_scale(const int * __restrict__ acc, const int * __restrict__ acc2, cons
 // drops n128 L2 lines of 128 bytes from p (dead data; the contents become undefined)
 static __global__ void __launch_bounds__(256)
 mmms_i8p_discard(char * __restrict__ p, const int64_t n128) {
+#if defined(AMPERE_MMA_AVAILABLE) // discard.global.L2: sm_80 PTX
     for (int64_t i = (int64_t) blockIdx.x*256 + threadIdx.x; i < n128; i += (int64_t) gridDim.x*256) {
         asm volatile("discard.global.L2 [%0], 128;" : : "l"(p + 128*i) : "memory");
     }
+#else
+    GGML_UNUSED_VARS(p, n128);
+    NO_DEVICE_CODE;
+#endif // defined(AMPERE_MMA_AVAILABLE)
 }
 
-// cuBLASLt int8 GEMM plan: C[n][ldc] (int32, m rows) = A[m][kk] (int8, ld kk) x B[n][kk] (int8, ld ldb); algorithm: the
-// heuristic's first; cached per shape
+// cuBLASLt int8 GEMM plan: C[n][ldc] (int32, m rows) = A[m][kk] (int8, ld kk) x B[n][kk] (int8, ld ldb), cached per shape.
+// Algorithm: the candidates are the heuristic's first MMMS_I8P_TOPN algorithms and its first MMMS_I8P_TOPN_NOSPLIT without a
+// split-K reduction (the heuristic tends to pick split-K "_red" tiles for the short-M, long-K slices of ffn_down, which can
+// lose to a plain tile when the slices of a matmul run on 2-3 streams). Outside a stream capture, the first use of a plan
+// times the candidates (on the stream of the matmul, its own buffers) and keeps the fastest, for every plan of the same
+// slice shape whose n is in the same power-of-two class (n of 128 or less: one class) when cuBLASLt accepts it for that n;
+// inside a capture a plan not chosen yet runs the cached choice of its class, else the heuristic's first (and is timed at its
+// next use outside a capture). The choice is fixed for the process. Candidates that cuBLASLt refuses with beta 0 or beta 1 (the
+// K-slice chains accumulate with beta 1) are dropped. The int32 sums are exact, so every algorithm gives the same bits (checked
+// with GGML_CUDA_MMMS_INT8_LT_ALGO=<i>: the i-th valid candidate of every plan, chosen outside a capture).
+// Env: GGML_CUDA_MMMS_INT8_LT_TIME=0 (the heuristic's first, as before), GGML_CUDA_MMMS_INT8_LT_ALGO=<i> (candidate i; for
+// checks), GGML_CUDA_MMMS_INT8_LT_LOG=1 (print the timings).
+#define MMMS_I8P_WS            (4u << 20) // cuBLASLt workspace per GEMM stream
+#define MMMS_I8P_TOPN          8
+#define MMMS_I8P_TOPN_NOSPLIT  4
+#define MMMS_I8P_NCAND         (MMMS_I8P_TOPN + MMMS_I8P_TOPN_NOSPLIT)
 struct mmms_i8p_gemm {
     int64_t m, n, kk, ldb, ldc;
     cublasLtMatmulDesc_t   op;
     cublasLtMatrixLayout_t la, lb, lc;
-    cublasLtMatmulAlgo_t   algo;
-    size_t                 ws;
+    cublasLtMatmulAlgo_t   algo;   // in use
+    bool                   chosen; // algo is final (timed, from its class, forced, or timing off)
+    int                    ncand;
+    cublasLtMatmulAlgo_t   cand[MMMS_I8P_NCAND];
 };
-#define MMMS_I8P_WS (4u << 20) // cuBLASLt workspace per GEMM stream
+// buffers and stream of a matmul for timing its plans (outside a capture): A, B, C, workspace of the plan's shape
+struct mmms_i8p_timing {
+    cudaStream_t stream; const int8_t * A; const int8_t * B; int * C; void * ws;
+};
 
-static const mmms_i8p_gemm & mmms_i8p_gemm_plan(ggml_backend_cuda_context & ctx, const int64_t m, const int64_t n, const int64_t kk,
-        const int64_t ldb, const int64_t ldc) {
-    static std::mutex                 mtx;
-    static std::vector<mmms_i8p_gemm> plans[GGML_CUDA_MAX_DEVICES];
-    const int id = ggml_cuda_get_device();
-    std::lock_guard<std::mutex> lock(mtx);
-    for (const mmms_i8p_gemm & p : plans[id]) {
-        if (p.m == m && p.n == n && p.kk == kk && p.ldb == ldb && p.ldc == ldc) {
-            return p;
+static int mmms_i8p_lt_env(const char * name, const int def) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : def;
+}
+
+static void mmms_i8p_algo_desc(const cublasLtMatmulAlgo_t & algo, char * buf, const size_t nbuf) {
+    int v[7] = {-1, -1, -1, -1, -1, -1, -1};
+    const cublasLtMatmulAlgoConfigAttributes_t at[7] = {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID,
+        CUBLASLT_ALGO_CONFIG_STAGES_ID, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+        CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION};
+    for (int i = 0; i < 7; ++i) {
+        uint32_t x = 0;
+        size_t   nw = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&algo, at[i], &x, sizeof(x), &nw) == CUBLAS_STATUS_SUCCESS) {
+            v[i] = (int) x;
         }
     }
-    mmms_i8p_gemm p = {m, n, kk, ldb, ldc, nullptr, nullptr, nullptr, nullptr, {}, 0};
-    CUBLAS_CHECK(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32I, CUDA_R_32I));
-    const cublasOperation_t tA = CUBLAS_OP_T;
-    const cublasOperation_t tB = CUBLAS_OP_N;
-    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof(tA)));
-    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof(tB)));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.la, CUDA_R_8I,  kk, m, kk));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.lb, CUDA_R_8I,  kk, n, ldb));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.lc, CUDA_R_32I, m,  n, ldc));
-    cublasLtMatmulPreference_t pref;
-    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
-    size_t ws = MMMS_I8P_WS;
-    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-    uint32_t al = 256;
-    while ((ldb*sizeof(int8_t)) % al != 0 || (kk % al) != 0) {
-        al >>= 1;
+    snprintf(buf, nbuf, "algo %d tile %d stages %d splitK %d red %d swz %d opt %d", v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+}
+
+// the class of a plan for the timed choice: the slice shape and the power-of-two class of n
+static std::array<int64_t, 6> mmms_i8p_gemm_class(const int id, const int64_t m, const int64_t n, const int64_t kk, const int64_t ldb,
+        const int64_t ldc) {
+    int64_t nc = 128;
+    while (nc < n) {
+        nc *= 2;
     }
-    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &al, sizeof(al)));
-    cublasLtMatmulHeuristicResult_t hr;
-    int nres = 0;
-    CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(ctx.cublaslt_handle(), p.op, p.la, p.lb, p.lc, p.lc, pref, 1, &hr, &nres));
-    GGML_ASSERT(nres > 0 && "no cuBLASLt int8 algorithm");
-    CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
-    p.algo = hr.algo;
-    p.ws   = hr.workspaceSize;
-    plans[id].push_back(p);
-    return plans[id].back();
+    return {(int64_t) id, m, kk, ldb, ldc == m ? 0 : ldc, nc};
+}
+
+// Returns a copy, taken under the mutex: a reference into the plan list would be left dangling when a later plan of the same
+// matmul reallocates the list, and the algorithm of a plan not chosen yet may be changed by another thread while it is in use
+// (the descriptors are never changed after creation; the copy holds their handles).
+static mmms_i8p_gemm mmms_i8p_gemm_plan(ggml_backend_cuda_context & ctx, const int64_t m, const int64_t n, const int64_t kk,
+        const int64_t ldb, const int64_t ldc, const mmms_i8p_timing * tm) {
+    static std::mutex                 mtx;
+    static std::vector<mmms_i8p_gemm> plans[GGML_CUDA_MAX_DEVICES];
+    static std::map<std::array<int64_t, 6>, cublasLtMatmulAlgo_t> classes; // the timed choice per class
+    static const int lt_time = mmms_i8p_lt_env("GGML_CUDA_MMMS_INT8_LT_TIME", 1);
+    static const int lt_algo = mmms_i8p_lt_env("GGML_CUDA_MMMS_INT8_LT_ALGO", -1);
+    static const int lt_log  = mmms_i8p_lt_env("GGML_CUDA_MMMS_INT8_LT_LOG", 0);
+    const int id = ggml_cuda_get_device();
+    std::lock_guard<std::mutex> lock(mtx);
+    mmms_i8p_gemm * pp = nullptr;
+    for (mmms_i8p_gemm & p : plans[id]) {
+        if (p.m == m && p.n == n && p.kk == kk && p.ldb == ldb && p.ldc == ldc) {
+            pp = &p;
+            break;
+        }
+    }
+    if (pp == nullptr) {
+        mmms_i8p_gemm p = {};
+        p.m = m; p.n = n; p.kk = kk; p.ldb = ldb; p.ldc = ldc;
+        CUBLAS_CHECK(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32I, CUDA_R_32I));
+        const cublasOperation_t tA = CUBLAS_OP_T;
+        const cublasOperation_t tB = CUBLAS_OP_N;
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof(tA)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof(tB)));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.la, CUDA_R_8I,  kk, m, kk));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.lb, CUDA_R_8I,  kk, n, ldb));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.lc, CUDA_R_32I, m,  n, ldc));
+        cublasLtMatmulPreference_t pref;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        size_t ws = MMMS_I8P_WS;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+        uint32_t al = 256;
+        while ((ldb*sizeof(int8_t)) % al != 0 || (kk % al) != 0) {
+            al >>= 1;
+        }
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &al, sizeof(al)));
+        cublasLtMatmulHeuristicResult_t hr[MMMS_I8P_TOPN];
+        int nres = 0;
+        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(ctx.cublaslt_handle(), p.op, p.la, p.lb, p.lc, p.lc, pref, MMMS_I8P_TOPN, hr, &nres));
+        GGML_ASSERT(nres > 0 && "no cuBLASLt int8 algorithm");
+        for (int i = 0; i < nres; ++i) {
+            if (hr[i].state == CUBLAS_STATUS_SUCCESS && hr[i].workspaceSize <= MMMS_I8P_WS) {
+                p.cand[p.ncand++] = hr[i].algo;
+            }
+        }
+        // the first ones without split-K (no reduction scheme)
+        const uint32_t red_none = CUBLASLT_REDUCTION_SCHEME_NONE;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_none, sizeof(red_none)));
+        nres = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(ctx.cublaslt_handle(), p.op, p.la, p.lb, p.lc, p.lc, pref, MMMS_I8P_TOPN_NOSPLIT, hr, &nres) !=
+                CUBLAS_STATUS_SUCCESS) {
+            nres = 0;
+        }
+        for (int i = 0; i < nres; ++i) {
+            bool dup = hr[i].state != CUBLAS_STATUS_SUCCESS || hr[i].workspaceSize > MMMS_I8P_WS;
+            for (int j = 0; j < p.ncand && !dup; ++j) {
+                dup = memcmp(&p.cand[j], &hr[i].algo, sizeof(cublasLtMatmulAlgo_t)) == 0;
+            }
+            if (!dup) {
+                p.cand[p.ncand++] = hr[i].algo;
+            }
+        }
+        CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+        GGML_ASSERT(p.ncand > 0 && "no cuBLASLt int8 algorithm");
+        p.algo = p.cand[0];
+        p.chosen = (lt_time == 0 && lt_algo < 0) || p.ncand == 1;
+        plans[id].push_back(p);
+        pp = &plans[id].back();
+    }
+    mmms_i8p_gemm & p = *pp;
+    if (p.chosen) {
+        return p;
+    }
+    // the timed choice of the class, if cuBLASLt takes it for this plan's n
+    const std::array<int64_t, 6> cls = mmms_i8p_gemm_class(id, m, n, kk, ldb, ldc);
+    const auto it = lt_algo >= 0 ? classes.end() : classes.find(cls);
+    if (it != classes.end()) {
+        cublasLtMatmulHeuristicResult_t chk = {};
+        if (cublasLtMatmulAlgoCheck(ctx.cublaslt_handle(), p.op, p.la, p.lb, p.lc, p.lc, &it->second, &chk) == CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize <= MMMS_I8P_WS) {
+            p.algo = it->second;
+        }
+        p.chosen = true;
+        return p;
+    }
+    if (tm == nullptr) {
+        return p; // inside a capture: the heuristic's first for now
+    }
+    // validate the candidates (one run each with beta 0 and with beta 1: the K-slice chains accumulate with beta 1, which
+    // cuBLASLt refuses for some split-K reductions), then time them: 3 rounds in rotating order of 2 runs each, the fastest
+    // round counts
+    constexpr int NR = 3;
+    std::vector<cudaEvent_t> ev(2*p.ncand);
+    for (cudaEvent_t & e : ev) {
+        CUDA_CHECK(cudaEventCreate(&e));
+    }
+    const int32_t one  = 1;
+    const int32_t zero = 0;
+    std::vector<bool> ok(p.ncand, true); // a candidate that cuBLASLt refuses to run is skipped
+    auto run = [&](const int c, const int32_t * beta) {
+        if (ok[c] && cublasLtMatmul(ctx.cublaslt_handle(), p.op, &one, tm->A, p.la, tm->B, p.lb, beta, tm->C, p.lc, tm->C, p.lc,
+                &p.cand[c], tm->ws, MMMS_I8P_WS, tm->stream) != CUBLAS_STATUS_SUCCESS) {
+            ok[c] = false;
+        }
+    };
+    for (int c = 0; c < p.ncand; ++c) {
+        run(c, &zero);
+        run(c, &one);
+    }
+    std::vector<float> best(p.ncand, 1e30f);
+    for (int r = 0; r < NR; ++r) {
+        for (int q = 0; q < p.ncand; ++q) {
+            const int c = (q + r) % p.ncand;
+            CUDA_CHECK(cudaEventRecord(ev[2*c], tm->stream));
+            run(c, &zero);
+            run(c, &zero);
+            CUDA_CHECK(cudaEventRecord(ev[2*c + 1], tm->stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(tm->stream));
+        for (int c = 0; c < p.ncand; ++c) {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev[2*c], ev[2*c + 1]));
+            best[c] = std::min(best[c], ms);
+        }
+    }
+    for (cudaEvent_t & e : ev) {
+        CUDA_CHECK(cudaEventDestroy(e));
+    }
+    int cb = 0;
+    for (int c = 1; c < p.ncand; ++c) {
+        if (ok[c] && (!ok[cb] || best[c] < best[cb])) {
+            cb = c;
+        }
+    }
+    if (lt_algo >= 0) { // GGML_CUDA_MMMS_INT8_LT_ALGO: the lt_algo-th of the validated candidates (or the last of them)
+        for (int c = 0, i = 0; c < p.ncand; ++c) {
+            if (ok[c] && i++ <= lt_algo) {
+                cb = c;
+            }
+        }
+    }
+    if (lt_log) {
+        for (int c = 0; c < p.ncand; ++c) {
+            char d[128];
+            mmms_i8p_algo_desc(p.cand[c], d, sizeof(d));
+            GGML_LOG_INFO("mmms_i8p: GEMM m %lld n %lld k %lld ldb %lld ldc %lld | cand %2d %-58s %8.1f us%s%s\n", (long long) m,
+                (long long) n, (long long) kk, (long long) ldb, (long long) ldc, c, d, ok[c] ? 500.0f*best[c] : -1.0f,
+                c == 0 ? " (heuristic first)" : "", c == cb ? " <- chosen" : "");
+        }
+    }
+    p.algo   = p.cand[cb];
+    p.chosen = true;
+    if (lt_algo < 0) {
+        classes[cls] = p.algo;
+    }
+    return p;
 }
 
 // per device: the decode stream (highest priority), two more GEMM streams, the events of a matmul; one matmul enqueued at a
@@ -3042,15 +3408,18 @@ static mmms_i8p_cfg mmms_i8p_pick(const int64_t m, const int64_t kk, const int64
     return {false, ns, n <= 1024 && slot < ((int64_t) 16 << 20) ? 3 : 2, n <= 128 || n >= 1024 ? 2 : 3}; // ring of at most ~33 MiB
 }
 
-// a.x (and a.x_up with glu) 2D, a.w_scale(_up), a.dst (2D), a.ne1 columns; y = natural int8 [ne11_pad][ne00], sy its scales
-template <int k, bool glu>
-static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int8_t * y, const int64_t ne11_pad) {
+// a.x (and a.x_up with glu) 2D, a.w_scale(_up), a.dst (2D), a.ne1 columns; y = natural int8 [ne11_pad][ne00], sy its scales;
+// k: the MS type of a.x, k_up: of a.x_up with glu (may differ from k), 0 without glu
+static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int8_t * y, const int64_t ne11_pad, const int k, const int k_up) {
     const int     id  = ggml_cuda_get_device();
     const int     nsm = ggml_cuda_info().devices[id].nsm;
+    const bool    glu = k_up != 0;
     const int64_t m   = a.ne01;
     const int64_t kk  = a.ne00;
     const int64_t n   = a.ne1;
     const int     nbk = (int) (kk/QK_MS);
+    const mmms_i8p_decode_t dec_kernel = mmms_i8p_decode_kernel(k, k_up);
+    GGML_ASSERT(dec_kernel != nullptr);
     const mmms_i8p_cfg cfg = mmms_i8p_pick(glu ? 2*m : m, kk, n);
     mmms_i8p_res & r = mmms_i8p_resources(id);
     std::lock_guard<std::mutex> lock(r.mtx);
@@ -3059,7 +3428,7 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     cudaStream_t gs[3] = {main, r.sg[0], r.sg[1]};
     const int ng = cfg.ng;
     const int nb = cfg.nb;
-    constexpr int gm = glu ? 2 : 1;
+    const int gm = glu ? 2 : 1;
 
     // slices: rows [r0, r0 + rows) x blocks [b0, b0 + nbs)
     struct slice { int r0, rows, b0, nbs; };
@@ -3100,17 +3469,38 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     auto decode = [&](const slice & s, int8_t * out, cudaStream_t st) {
         const int64_t ntask = (int64_t) gm*s.rows*((s.nbs + MMMS_I8P_UNR - 1)/MMMS_I8P_UNR);
         const int grid = (int) std::min<int64_t>((ntask + MMMS_I8P_NT/WARP_SIZE - 1)/(MMMS_I8P_NT/WARP_SIZE), (int64_t) 8*nsm);
-        mmms_i8p_decode<k, glu><<<grid, MMMS_I8P_NT, 0, st>>>(a, out, s.r0, s.rows, s.b0, s.nbs, (int64_t) s.nbs*QK_MS);
+        dec_kernel<<<grid, MMMS_I8P_NT, 0, st>>>(a, out, s.r0, s.rows, s.b0, s.nbs, (int64_t) s.nbs*QK_MS);
         CUDA_CHECK(cudaGetLastError());
     };
     auto scale = [&](const int * c, const int * c2, const int64_t ldc, const int r0, const int rows, cudaStream_t st) {
         const int64_t total = (int64_t) rows/4*n;
         const int grid = (int) std::min<int64_t>((total + 255)/256, (int64_t) 8*nsm);
-        mmms_i8p_scale<glu><<<grid, 256, 0, st>>>(c, c2, ldc, a, r0, rows);
+        if (glu) {
+            mmms_i8p_scale<true><<<grid, 256, 0, st>>>(c, c2, ldc, a, r0, rows);
+        } else {
+            mmms_i8p_scale<false><<<grid, 256, 0, st>>>(c, c2, ldc, a, r0, rows);
+        }
         CUDA_CHECK(cudaGetLastError());
     };
     const int32_t one = 1;
     const int32_t zero = 0;
+    // the GEMM of a slice. cuBLASLt took the plan's candidates when the plan was made; should it refuse the plan's algorithm
+    // here anyway, the first candidate it takes runs instead of an abort (a refused call enqueues nothing, also in a capture)
+    auto gemm = [&](const mmms_i8p_gemm & p, const int8_t * A, const int8_t * B, const int32_t * beta, int * C, char * ws,
+            cudaStream_t st) {
+        cublasStatus_t stat = cublasLtMatmul(ctx.cublaslt_handle(), p.op, &one, A, p.la, B, p.lb, beta, C, p.lc, C, p.lc, &p.algo,
+            ws, MMMS_I8P_WS, st);
+        for (int c = 0; c < p.ncand && stat != CUBLAS_STATUS_SUCCESS; ++c) {
+            stat = cublasLtMatmul(ctx.cublaslt_handle(), p.op, &one, A, p.la, B, p.lb, beta, C, p.lc, C, p.lc, &p.cand[c],
+                ws, MMMS_I8P_WS, st);
+            static std::atomic<bool> warned{false};
+            if (stat == CUBLAS_STATUS_SUCCESS && !warned.exchange(true)) {
+                GGML_LOG_WARN("%s: cuBLASLt refused the chosen int8 algorithm (m %lld n %lld k %lld), candidate %d runs instead\n",
+                    __func__, (long long) p.m, (long long) p.n, (long long) p.kk, c);
+            }
+        }
+        CUBLAS_CHECK(stat);
+    };
 
     // replay the graph of this matmul when it was enqueued before with the same pointers and sizes, else capture it
     // (not while the compute stream is being captured: then the pipeline is part of that graph)
@@ -3122,11 +3512,11 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     if (use_graph) {
         uint32_t lim;
         memcpy(&lim, &a.glu_limit, sizeof(lim));
-        const uint64_t v[] = {(uint64_t) id, (uint64_t) k, (uint64_t) glu, (uint64_t) (uintptr_t) a.x, (uint64_t) (uintptr_t) a.x_up,
-            (uint64_t) (uintptr_t) a.w_scale, (uint64_t) (uintptr_t) a.w_scale_up, (uint64_t) a.w_nrows, (uint64_t) (uintptr_t) a.inv_scale,
-            (uint64_t) (uintptr_t) a.dst, (uint64_t) (uintptr_t) y, (uint64_t) (uintptr_t) abuf, (uint64_t) (uintptr_t) cbuf,
-            (uint64_t) (uintptr_t) wsbuf, (uint64_t) m, (uint64_t) kk, (uint64_t) n, (uint64_t) ne11_pad, (uint64_t) a.s01,
-            (uint64_t) a.s01_up, (uint64_t) a.s1, (uint64_t) a.glu_op, (uint64_t) lim, (uint64_t) (uintptr_t) main};
+        const uint64_t v[] = {(uint64_t) id, (uint64_t) k | (uint64_t) k_up << 8, (uint64_t) glu, (uint64_t) (uintptr_t) a.x,
+            (uint64_t) (uintptr_t) a.x_up, (uint64_t) (uintptr_t) a.w_scale, (uint64_t) (uintptr_t) a.w_scale_up, (uint64_t) a.w_nrows,
+            (uint64_t) (uintptr_t) a.inv_scale, (uint64_t) (uintptr_t) a.dst, (uint64_t) (uintptr_t) y, (uint64_t) (uintptr_t) abuf,
+            (uint64_t) (uintptr_t) cbuf, (uint64_t) (uintptr_t) wsbuf, (uint64_t) m, (uint64_t) kk, (uint64_t) n, (uint64_t) ne11_pad,
+            (uint64_t) a.s01, (uint64_t) a.s01_up, (uint64_t) a.s1, (uint64_t) a.glu_op, (uint64_t) lim, (uint64_t) (uintptr_t) main};
         static_assert(sizeof(v)/sizeof(v[0]) == MMMS_I8P_KEY, "key size");
         std::copy(std::begin(v), std::end(v), key.begin());
         const auto it = r.graphs.find(key);
@@ -3134,6 +3524,20 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
             CUDA_CHECK(cudaGraphLaunch(it->second, main));
             return;
         }
+    }
+
+    // the GEMM plans of the slices; outside a capture their algorithms are timed here (on this matmul's buffers, before any of
+    // its work is enqueued) the first time a plan of their class is used
+    std::vector<mmms_i8p_gemm> plan(S);
+    for (int g = 0; g < S; ++g) {
+        const slice & s = sl[g];
+        const int64_t kk_g  = cfg.kslice ? (int64_t) s.nbs*QK_MS : kk;
+        const int64_t ldc_g = cfg.kslice ? ldc_k : (int64_t) gm*s.rows;
+        const mmms_i8p_timing tm = {main, abuf, y + (int64_t) s.b0*QK_MS, cbuf, wsbuf};
+        plan[g] = mmms_i8p_gemm_plan(ctx, (int64_t) gm*s.rows, ne11_pad, kk_g, kk, ldc_g,
+            capture == cudaStreamCaptureStatusNone ? &tm : nullptr);
+    }
+    if (use_graph) {
         CUDA_CHECK(cudaStreamBeginCapture(main, cudaStreamCaptureModeRelaxed));
     }
 
@@ -3147,15 +3551,14 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     CUDA_CHECK(cudaEventRecord(r.ed[0], r.sd));
     for (int g = 0; g < S; ++g) {
         const slice & s = sl[g];
+        const mmms_i8p_gemm & p = plan[g];
         const int q = cfg.kslice ? (S > 1 ? g % 2 : 0) : g % ng;
         cudaStream_t st = gs[q];
         CUDA_CHECK(cudaStreamWaitEvent(st, r.ed[g], 0));
         int8_t * A = abuf + (int64_t) (g % nb)*slot_bytes;
         if (cfg.kslice) {
-            const mmms_i8p_gemm & p = mmms_i8p_gemm_plan(ctx, gm*m, ne11_pad, (int64_t) s.nbs*QK_MS, kk, ldc_k);
             int * C = cbuf + (int64_t) q*ldc_k*ne11_pad;
-            CUBLAS_CHECK(cublasLtMatmul(ctx.cublaslt_handle(), p.op, &one, A, p.la, y + (int64_t) s.b0*QK_MS, p.lb, g >= 2 ? &one : &zero,
-                C, p.lc, C, p.lc, &p.algo, wsbuf + (size_t) q*MMMS_I8P_WS, MMMS_I8P_WS, st));
+            gemm(p, A, y + (int64_t) s.b0*QK_MS, g >= 2 ? &one : &zero, C, wsbuf + (size_t) q*MMMS_I8P_WS, st);
             CUDA_CHECK(cudaEventRecord(r.eg[g], st));
             if (g == S - 1) {
                 if (S > 1) {
@@ -3165,10 +3568,8 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
                 scale(cbuf, S > 1 ? cbuf + ldc_k*ne11_pad : nullptr, ldc_k, 0, (int) m, main);
             }
         } else {
-            const mmms_i8p_gemm & p = mmms_i8p_gemm_plan(ctx, gm*s.rows, ne11_pad, kk, kk, gm*s.rows);
             int * C = cbuf + (int64_t) q*cslot;
-            CUBLAS_CHECK(cublasLtMatmul(ctx.cublaslt_handle(), p.op, &one, A, p.la, y, p.lb, &zero, C, p.lc, C, p.lc, &p.algo,
-                wsbuf + (size_t) q*MMMS_I8P_WS, MMMS_I8P_WS, st));
+            gemm(p, A, y, &zero, C, wsbuf + (size_t) q*MMMS_I8P_WS, st);
             scale(C, nullptr, gm*s.rows, s.r0, s.rows, st);
             CUDA_CHECK(cudaEventRecord(r.eg[g], st));
         }
@@ -3212,10 +3613,21 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     }
 }
 
-// GGML_CUDA_MMMS_INT8=1: dense MS prompt matmuls of more than GGML_CUDA_MMMS_INT8_MIN columns (default 64) on the INT8 path,
-// on NVIDIA GPUs with int8 mma.m16n8k32 (Ampere and newer) and a build for one
+// The INT8 path (on by default; GGML_CUDA_MMMS_INT8=0 turns it off): dense MS prompt matmuls (contiguous weights) of more than
+// GGML_CUDA_MMMS_INT8_MIN columns (default 64), on NVIDIA GPUs with int8 mma.m16n8k32 (compute capability 8.0 and newer) and a
+// build for one. Token generation (mat-vec), the small batches (mul_mat_ms_c_small) and MUL_MAT_ID keep their paths; older
+// GPUs and other backends are not affected. Without GGML_CUDA_MMMS_INT8, an explicit request for the opt-in FP8 path
+// (GGML_CUDA_MMMS_FP8=1) or the activation emulation (GGML_CUDA_MMMS_EMU_A8) keeps INT8 off, as before the default changed.
 static bool mmms_use_int8(const int id, const int64_t ne11) {
-    static const bool env  = getenv("GGML_CUDA_MMMS_INT8") != nullptr && atoi(getenv("GGML_CUDA_MMMS_INT8")) != 0;
+    static const bool env = [] {
+        const char * e = getenv("GGML_CUDA_MMMS_INT8");
+        if (e != nullptr) {
+            return atoi(e) != 0;
+        }
+        const char * f8  = getenv("GGML_CUDA_MMMS_FP8");
+        const char * emu = getenv("GGML_CUDA_MMMS_EMU_A8");
+        return !((f8 != nullptr && atoi(f8) != 0) || (emu != nullptr && atoi(emu) > 0));
+    }();
     static const int  nmin = getenv("GGML_CUDA_MMMS_INT8_MIN") ? atoi(getenv("GGML_CUDA_MMMS_INT8_MIN")) : 64;
     if (!env || ne11 <= std::max(nmin, MMMS_SMALL_MAX_COLS)) {
         return false;
@@ -3241,9 +3653,13 @@ static mmms_i8_cfg mmms_i8_pick(const int64_t ne11) {
 }
 
 
-// whether the INT8 path runs gate and up (and the glu) in one kernel
+// whether the INT8 path runs gate and up (and the glu) in one op: both paths (the pipeline and the warp-specialized kernel) take
+// gate and up of MS types up to MMMS_GLU_MAX_DK bits apart (each decoded with its own type)
 static bool mmms_i8_fuses(const ggml_tensor * gate, const ggml_tensor * up, const int64_t ne11) {
-    return mmms_i8_pick(ne11).ws && gate->type == up->type && ggml_is_contiguous(gate) && ggml_is_contiguous(up);
+    const int kg = mmms_type_bits(gate->type);
+    const int ku = mmms_type_bits(up->type);
+    return mmms_i8_pick(ne11).ws && kg > 0 && ku > 0 && abs(kg - ku) <= MMMS_GLU_MAX_DK && ggml_is_contiguous(gate) &&
+        ggml_is_contiguous(up);
 }
 
 // The weight scales of the INT8 path, per tensor: computed on first use (a pre-pass over the decoded weights) and kept until the
@@ -3331,16 +3747,18 @@ static const float * mmms_i8_weight_scales(ggml_backend_cuda_context & ctx, cons
     return s;
 }
 
-// whether a matmul takes the sliced pipeline: 2D contiguous weights (gate and up of one type), 2D f32 src1, rows a multiple
-// of 16, a 16-byte aligned dst with a row stride of a multiple of 4 floats; not while the graph runs branches on concurrent
-// streams (the pipeline forks its own). GGML_CUDA_MMMS_INT8_PIPE=0: never (the fused kernels).
+// whether a matmul can take the sliced pipeline: 2D contiguous weights (with glu: gate and up of the same shape, types up to
+// MMMS_GLU_MAX_DK bits apart), 2D f32 src1, rows a multiple of 16, a 16-byte aligned dst with a row stride of a multiple of
+// 4 floats; not while the graph runs branches on concurrent streams (the pipeline forks its own). GGML_CUDA_MMMS_INT8_PIPE=0:
+// never (the fused kernels).
 static bool mmms_i8p_applies(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_up,
         const ggml_tensor * src1, const ggml_tensor * dst) {
     static const bool env = !getenv("GGML_CUDA_MMMS_INT8_PIPE") || atoi(getenv("GGML_CUDA_MMMS_INT8_PIPE")) != 0;
     return env && ctx.stream_context().concurrent_events.empty() && ctx.curr_stream_no == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 && ggml_is_contiguous(src0) &&
-        (src0_up == nullptr || (ggml_is_contiguous(src0_up) && src0_up->type == src0->type && ggml_are_same_shape(src0, src0_up))) &&
+        (src0_up == nullptr || (ggml_is_contiguous(src0_up) && ggml_are_same_shape(src0, src0_up) &&
+            mmms_i8p_decode_kernel(mmms_type_bits(src0->type), mmms_type_bits(src0_up->type)) != nullptr)) &&
         src0->ne[1] % 16 == 0 && dst->nb[0] == sizeof(float) && dst->nb[1] % (4*sizeof(float)) == 0 && (uintptr_t) dst->data % 16 == 0;
 }
 
@@ -3386,13 +3804,128 @@ static void ggml_cuda_mul_mat_ms_i8p(ggml_backend_cuda_context & ctx, const ggml
     a.ne1 = ne11; a.ne11_pad = ne11_pad; a.ne12 = 1; a.ne13 = 1; a.r2 = 1; a.r3 = 1;
     a.s1 = nb1/sizeof(float);
     const int8_t * y = (const int8_t *) yb;
-#define MMMS_I8P_CASE(k_)     case GGML_TYPE_MS_C##k_:         if (src0_up) { mmms_i8p_run<k_, true>(ctx, a, y, ne11_pad); } else { mmms_i8p_run<k_, false>(ctx, a, y, ne11_pad); }         break;
-    switch (src0->type) {
-        MMMS_I8P_CASE(1) MMMS_I8P_CASE(2) MMMS_I8P_CASE(3) MMMS_I8P_CASE(4) MMMS_I8P_CASE(5) MMMS_I8P_CASE(6)
-        default:
-            GGML_ABORT("fatal error");
+    mmms_i8p_run(ctx, a, y, ne11_pad, mmms_type_bits(src0->type), src0_up ? mmms_type_bits(src0_up->type) : 0);
+}
+
+// the DRAM bandwidth of device id (bytes/s) from a device-to-device copy of max(64 MiB, 4*L2) on a stream of its own (also
+// possible while another stream is being captured); 0 if the buffers cannot be allocated
+static double mmms_measure_dram_bw(const int id, const size_t l2) {
+    const size_t nb = std::max<size_t>((size_t) 64 << 20, 4*l2);
+    char * a = nullptr;
+    char * b = nullptr;
+    if (cudaMalloc(&a, nb) != cudaSuccess || cudaMalloc(&b, nb) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (a) {
+            CUDA_CHECK(cudaFree(a));
+        }
+        return 0.0;
     }
-#undef MMMS_I8P_CASE
+    cudaStream_t st;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaEvent_t e0, e1;
+    CUDA_CHECK(cudaEventCreate(&e0));
+    CUDA_CHECK(cudaEventCreate(&e1));
+    CUDA_CHECK(cudaMemsetAsync(a, 1, nb, st));
+    CUDA_CHECK(cudaMemcpyAsync(b, a, nb, cudaMemcpyDeviceToDevice, st));
+    float best = 1e30f;
+    for (int i = 0; i < 3; ++i) {
+        CUDA_CHECK(cudaEventRecord(e0, st));
+        CUDA_CHECK(cudaMemcpyAsync(i % 2 ? a : b, i % 2 ? b : a, nb, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaEventRecord(e1, st));
+        CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        best = std::min(best, ms);
+    }
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    CUDA_CHECK(cudaStreamDestroy(st));
+    CUDA_CHECK(cudaFree(a));
+    CUDA_CHECK(cudaFree(b));
+    GGML_UNUSED(id);
+    return best > 0.0f ? 2.0*nb/(best*1e-3) : 0.0;
+}
+
+// Fused kernel or pipeline, for the 2D matmuls that both can run: the warp-specialized kernel (mul_mat_ms_c_i8w) up to
+// n = mmms_i8_fused_max_n(device) columns, the sliced pipeline above. Their costs per weight:
+//  - the pipeline decodes each weight once, but writes it as int8 to its ring and reads it back in the GEMM (2 bytes) and
+//    writes and reads the int32 sums (8 bytes per output, 8n/K per weight). While the ring (12 .. 44 MiB, mmms_i8p_pick)
+//    stays in L2 that round trip costs L2 bandwidth only; where it does not fit, it goes to DRAM;
+//  - the fused kernel never writes the weights, but decodes them once per column tile (256 columns, 128 up to n = 128) on
+//    producer warps next to the mma warps: SM cycles per weight and tile.
+// So with at least 48 MiB of L2 (the largest ring and its int32 sums stay in L2) never fused: RTX 4080 SUPER (64 MB) measured
+// the pipeline faster at every n (1.4 .. 1.8x on the 27B FFN shapes, strict harness). With less L2: fused up to the number of
+// column tiles T at which the fused kernel's extra decode passes cost as much as the round trip at DRAM speed; T is about
+// proportional to 1/B, B = DRAM bytes per SM cycle = bandwidth/(SMs*clock). Anchor: the GB10 (48 SMs, 24 MB L2, 273 GB/s
+// LPDDR5x, B ~ 2.3) measured the fused kernel faster at n = 512 (27B MS4.3 pp512 966 vs 910 t/s) and slower at 2048
+// (898 vs 1243 t/s), so T = 2 there. With two measured devices the rule is a step in B with bands a factor 1.5 wide around
+// that anchor (the GB10 stays at 512 whatever clock it reports, within that factor): B <= 3.4: n <= 512 fused (2 tiles),
+// B <= 6.8: n <= 256 (1 tile), above that never (DRAM fast per SM, e.g. HBM: the round trip costs less than the fused
+// kernel's slower decode).
+// Bandwidth: 2*memory clock*bus width (discrete GPUs); where that is missing or implausible, or the memory is shared with
+// the CPU (integrated, e.g. the GB10: its memory clock attribute need not be the LPDDR data rate), a timed device copy once.
+// Clock: the SM clock attribute (2 GHz if missing). GGML_CUDA_MMMS_INT8_FUSED_MAX_N=<n> overrides the rule (0: never fused,
+// e.g. 1000000: always). The choice is logged once per device.
+static int64_t mmms_i8_fused_max_n(const int id) {
+    static std::mutex mtx;
+    static int64_t    nmax[GGML_CUDA_MAX_DEVICES];
+    static bool       done[GGML_CUDA_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lock(mtx);
+    if (done[id]) {
+        return nmax[id];
+    }
+    done[id] = true;
+    const char * e = getenv("GGML_CUDA_MMMS_INT8_FUSED_MAX_N");
+    if (e != nullptr) {
+        nmax[id] = std::max<int64_t>(0, atoll(e));
+        GGML_LOG_INFO("%s: device %d: INT8 fused kernel up to n = %lld (GGML_CUDA_MMMS_INT8_FUSED_MAX_N), pipeline above\n", __func__,
+            id, (long long) nmax[id]);
+        return nmax[id];
+    }
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
+    int clk_khz = 0;
+    int mem_khz = 0;
+    int bus     = 0;
+    if (cudaDeviceGetAttribute(&clk_khz, cudaDevAttrClockRate, id) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, id) != cudaSuccess ||
+            cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, id) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    const size_t l2 = (size_t) std::max(prop.l2CacheSize, 0);
+    double bw = 2.0*mem_khz*1e3*bus/8.0;
+    const bool measure = prop.integrated != 0 || !(bw >= 20e9 && bw <= 20e12);
+    if (measure && l2 < ((size_t) 48 << 20)) {
+        bw = mmms_measure_dram_bw(id, l2);
+    }
+    const double clk = clk_khz > 0 ? clk_khz*1e3 : 2e9;
+    const double B   = bw/(prop.multiProcessorCount*clk);
+    int64_t n = 0;
+    if (l2 >= ((size_t) 48 << 20) || bw <= 0.0) {
+        n = 0; // the ring stays in L2 (or the bandwidth is unknown): the pipeline, as measured on the RTX 4080 SUPER
+    } else {
+        n = B <= 3.4 ? 512 : B <= 6.8 ? 256 : 0;
+    }
+    nmax[id] = n;
+    GGML_LOG_INFO("%s: device %d (%s): L2 %.0f MiB, DRAM %.0f GB/s (%s), %d SMs at %.2f GHz: %.2f bytes per SM cycle -> INT8 "
+        "fused kernel up to n = %lld, pipeline above\n", __func__, id, prop.name, l2/1048576.0, bw*1e-9,
+        measure && l2 < ((size_t) 48 << 20) ? "measured" : "memory clock x bus width", prop.multiProcessorCount, clk*1e-9, B, (long long) n);
+    return n;
+}
+
+// the warp-specialized kernel bm x bn (rpt) of gate type k and up type k_up (0: no glu)
+template <int k, int bm, int bn, int rpt>
+static void mul_mat_ms_c_i8w_switch(ggml_backend_cuda_context & ctx, const mmms_args & a, const int k_up) {
+#define MMMS_I8W_KU(ku_) \
+    if constexpr (ku_ == 0 || (ku_ >= k - MMMS_GLU_MAX_DK && ku_ <= k + MMMS_GLU_MAX_DK)) { \
+        if (k_up == ku_) { \
+            mul_mat_ms_c_i8w_launch<k, bm, bn, rpt, ku_>(ctx, a); \
+            return; \
+        } \
+    }
+    MMMS_I8W_KU(0) MMMS_I8W_KU(1) MMMS_I8W_KU(2) MMMS_I8W_KU(3) MMMS_I8W_KU(4) MMMS_I8W_KU(5) MMMS_I8W_KU(6)
+#undef MMMS_I8W_KU
+    GGML_ABORT("fatal error");
 }
 
 // the dense prompt matmul on the INT8 path (with src0_up: gate/up fusion, dst = glu(gate, up)): the int8 y is kept for the
@@ -3401,13 +3934,14 @@ static void ggml_cuda_mul_mat_ms_i8(ggml_backend_cuda_context & ctx, const ggml_
         const ggml_tensor * src1, ggml_tensor * dst, const bool cache_ok, const int glu_op, const float glu_limit) {
     GGML_TENSOR_BINARY_OP_LOCALS;
     GGML_ASSERT(ne00 <= MMMS_I8_MAX_K);
-    if (mmms_i8p_applies(ctx, src0, src0_up, src1, dst)) {
+    if (mmms_i8p_applies(ctx, src0, src0_up, src1, dst) && ne11 > mmms_i8_fused_max_n(ggml_cuda_get_device())) {
         ggml_cuda_mul_mat_ms_i8p(ctx, src0, src0_up, src1, dst, cache_ok, glu_op, glu_limit);
         return;
     }
     cudaStream_t stream = ctx.stream();
     const mmms_i8_cfg cfg = mmms_i8_pick(ne11);
-    GGML_ASSERT(src0_up == nullptr || (cfg.ws && src0_up->type == src0->type));
+    const int k_up = src0_up ? mmms_type_bits(src0_up->type) : 0;
+    GGML_ASSERT(src0_up == nullptr || (cfg.ws && abs(k_up - mmms_type_bits(src0->type)) <= MMMS_GLU_MAX_DK));
     const int bn = cfg.bn;
 
     const int64_t ne11_pad = GGML_PAD(ne11, bn);
@@ -3450,11 +3984,10 @@ static void ggml_cuda_mul_mat_ms_i8(ggml_backend_cuda_context & ctx, const ggml_
     a.ntiles_m = (ne01 + cfg.bm - 1)/cfg.bm;
     a.ntiles_n = ne11_pad/bn;
     a.ntiles   = a.ntiles_m*a.ntiles_n*ne12*ne13;
-    const bool glu = src0_up != nullptr;
 
 #define MMMS_I8W_CFG(k_, bm_, bn_, rpt_) \
     if (cfg.bm == bm_ && cfg.bn == bn_ && cfg.rpt == rpt_) { \
-        if (glu) { mul_mat_ms_c_i8w_launch<k_, bm_, bn_, rpt_, true>(ctx, a); } else { mul_mat_ms_c_i8w_launch<k_, bm_, bn_, rpt_, false>(ctx, a); } \
+        mul_mat_ms_c_i8w_switch<k_, bm_, bn_, rpt_>(ctx, a, k_up); \
         break; \
     }
 #define MMMS_I8_CASE(k_) \
@@ -3476,6 +4009,30 @@ static void ggml_cuda_mul_mat_ms_i8(ggml_backend_cuda_context & ctx, const ggml_
     CUDA_CHECK(cudaGetLastError());
 }
 
+#else
+
+static bool mmms_use_int8(const int id, const int64_t ne11) {
+    GGML_UNUSED_VARS(id, ne11);
+    return false;
+}
+
+static bool mmms_i8_fuses(const ggml_tensor * gate, const ggml_tensor * up, const int64_t ne11) {
+    GGML_UNUSED_VARS(gate, up, ne11);
+    return false;
+}
+
+static void ggml_cuda_mul_mat_ms_i8(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_up,
+        const ggml_tensor * src1, ggml_tensor * dst, const bool cache_ok, const int glu_op, const float glu_limit) {
+    GGML_UNUSED_VARS(ctx, src0, src0_up, src1, dst, cache_ok, glu_op, glu_limit);
+    GGML_ABORT("fatal error");
+}
+
+void ggml_cuda_mmms_i8_forget(const int device, const void * data, const size_t size) {
+    GGML_UNUSED_VARS(device, data, size);
+}
+
+#endif // defined(MMMS_INT8_AVAILABLE)
+
 // gate/up fusion: the 128 column tile, nwarps/2 warps on the gate rows and as many on the same rows of the up weights
 #define MMMS_GLU_BN 128
 
@@ -3491,21 +4048,6 @@ static void mul_mat_ms_c_glu(ggml_backend_cuda_context & ctx, const int nwarps, 
     } else {
         if (acc_f16) { mul_mat_ms_c_launch<k,  8, MMMS_GLU_BN, true,  true, k_up>(ctx, a, false); }
         else         { mul_mat_ms_c_launch<k,  8, MMMS_GLU_BN, false, true, k_up>(ctx, a, false); }
-    }
-}
-
-// gate/up types of a fused pair: up to MMMS_GLU_MAX_DK bits apart
-#define MMMS_GLU_MAX_DK 2
-
-static int mmms_type_bits(const ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_MS_C1: return 1;
-        case GGML_TYPE_MS_C2: return 2;
-        case GGML_TYPE_MS_C3: return 3;
-        case GGML_TYPE_MS_C4: return 4;
-        case GGML_TYPE_MS_C5: return 5;
-        case GGML_TYPE_MS_C6: return 6;
-        default:              return 0;
     }
 }
 
@@ -3868,7 +4410,7 @@ static void ggml_cuda_mul_mat_ms_impl(ggml_backend_cuda_context & ctx, const ggm
 
     const bool stream_k = true;
 
-    // opt-in INT8 tensor cores (lossy, GGML_CUDA_MMMS_INT8=1): dense matmuls of more than GGML_CUDA_MMMS_INT8_MIN columns
+    // INT8 tensor cores (lossy, on by default, GGML_CUDA_MMMS_INT8=0: off): dense matmuls of more than GGML_CUDA_MMMS_INT8_MIN columns
     if (mmms_use_int8(id, ne11) && ggml_is_contiguous(src0) && (src0_up == nullptr || mmms_i8_fuses(src0, src0_up, ne11))) {
         ggml_cuda_mul_mat_ms_i8(ctx, src0, src0_up, src1, dst, cache_ok, glu_op, glu_limit);
         return;
