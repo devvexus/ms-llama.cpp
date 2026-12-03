@@ -47,21 +47,22 @@ MSX8 runs MS prompt processing on the GPU's INT8 tensor cores. It covers the den
 - **Where it is on by default:** GPUs of compute capability 8.9 (RTX 40 series and other Ada GPUs) and 12.1 (GB10 / DGX Spark). It was measured on these: bit-exact against a CPU reference of the same arithmetic, clean under compute-sanitizer, and faster than the default path.
   - On other NVIDIA GPUs with compute capability 8.0 or newer (RTX 30, A100, H100, RTX 50, B200), `GGML_CUDA_MMMS_INT8=1` turns it on. It is not on by default there until it has been measured.
   - B300 is meant to run MSX8 as FP8 and stays off unless forced.
-  - The log shows the state of each GPU (`mmms_use_int8: ...`).
+  - With info-level logging (`-lv 3` or higher), the log shows the state of each GPU (`mmms_use_int8: ...`, `mmms_i8_fused_max_n: ...`).
 - **Speed (RTX 4080 SUPER, Qwen3.8-27B MS2.7, llama-bench):** pp512 1997 -> 3075 t/s, pp2048 1965 -> 2999 t/s.
 - **Environment variables:**
 
   | Variable | Effect |
   |---|---|
   | `GGML_CUDA_MMMS_INT8=0` / `=1` | Off everywhere / on wherever supported. |
-  | `GGML_CUDA_MMMS_INT8_MIN=<n>` | Smallest batch that uses it (default 64). |
+  | `GGML_CUDA_MMMS_INT8_MIN=<n>` | Batches of more than n tokens use it (default 64). |
   | `GGML_CUDA_MMMS_INT8_FUSED_MAX_N=<n>` | Batches up to n use the fused kernel and larger ones the sliced pipeline. Default: 512 on GB10, 0 elsewhere. |
   | `GGML_CUDA_MMMS_INT8_PIPE=0` | Fused kernel only. |
   | `GGML_CUDA_MMMS_INT8_GRAPHS=0` | No CUDA graphs inside the pipeline. |
   | `GGML_CUDA_MMMS_INT8_LT_TIME=0`, `_LT_LOG=1` | cuBLASLt algorithm: heuristic only / log the timed choice. |
 
 - **Memory:** the pipeline needs some extra VRAM for its working buffers (see below). If a model only just fits, lower `-ngl` or set `GGML_CUDA_MMMS_INT8=0`.
-- **Not covered:** MoE expert matmuls (`MUL_MAT_ID`) keep the existing path. Multi-GPU splits and Linux builds have not been tested yet.
+- **Not covered:** MoE expert matmuls of MS models (`MUL_MAT_ID`) keep the existing MS kernels. Multi-GPU splits and Linux builds have not been tested yet. On Ada GPUs it was measured on an RTX 4080 SUPER (64 MB L2); other Ada GPUs run the same path, so far unmeasured.
+- **Known limitation:** the per-row weight scales of model weights are computed at first use and cached. If a program rewrites a loaded model's weight buffers in place after prompts have run (llama.cpp's tools do not), ggml CUDA graphs captured before the rewrite would still read the old scales. Use `GGML_CUDA_MMMS_INT8=0` or `GGML_CUDA_DISABLE_GRAPHS=1` for that case.
 
 ## Credit
 

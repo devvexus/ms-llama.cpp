@@ -3121,8 +3121,13 @@ mmms_i8p_discard(char * __restrict__ p, const int64_t n128) {
 // next use outside a capture). The choice is fixed for the process. Candidates that cuBLASLt refuses with beta 0 or beta 1 (the
 // K-slice chains accumulate with beta 1) are dropped. The int32 sums are exact, so every algorithm gives the same bits (checked
 // with GGML_CUDA_MMMS_INT8_LT_ALGO=<i>: the i-th valid candidate of every plan, chosen outside a capture).
-// Env: GGML_CUDA_MMMS_INT8_LT_TIME=0 (the heuristic's first, as before), GGML_CUDA_MMMS_INT8_LT_ALGO=<i> (candidate i; for
-// checks), GGML_CUDA_MMMS_INT8_LT_LOG=1 (print the timings).
+// Plans of more than MMMS_I8P_TIME_MAX_N columns keep the heuristic's first: candidates are timed alone, but in the pipeline
+// the GEMMs share the GPU with the decode and scaling passes, and at large n the heuristic's large tiles won under that load
+// (GB10, 27B MS4.3, pipeline: pp512 timed +8 %, pp2048 timed -4 %; RTX 4080 SUPER, 27B MS2.7: timed = heuristic within 0.1 %
+// at pp512, pp1024 and pp2048).
+// Env: GGML_CUDA_MMMS_INT8_LT_TIME=0 (the heuristic's first everywhere), GGML_CUDA_MMMS_INT8_LT_ALGO=<i> (candidate i, at
+// every n; for checks), GGML_CUDA_MMMS_INT8_LT_LOG=1 (print the timings).
+#define MMMS_I8P_TIME_MAX_N    1024
 #define MMMS_I8P_WS            (4u << 20) // cuBLASLt workspace per GEMM stream
 #define MMMS_I8P_TOPN          8
 #define MMMS_I8P_TOPN_NOSPLIT  4
@@ -3240,7 +3245,7 @@ static mmms_i8p_gemm mmms_i8p_gemm_plan(ggml_backend_cuda_context & ctx, const i
         CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
         GGML_ASSERT(p.ncand > 0 && "no cuBLASLt int8 algorithm");
         p.algo = p.cand[0];
-        p.chosen = (lt_time == 0 && lt_algo < 0) || p.ncand == 1;
+        p.chosen = ((lt_time == 0 || n > MMMS_I8P_TIME_MAX_N) && lt_algo < 0) || p.ncand == 1;
         plans[id].push_back(p);
         pp = &plans[id].back();
     }
@@ -3593,6 +3598,7 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
             capture == cudaStreamCaptureStatusNone ? &tm : nullptr);
     }
     if (use_graph) {
+        ggml_cuda_capture_count(+1);
         CUDA_CHECK(cudaStreamBeginCapture(main, cudaStreamCaptureModeRelaxed));
     }
 
@@ -3653,6 +3659,7 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     if (use_graph) {
         cudaGraph_t graph;
         CUDA_CHECK(cudaStreamEndCapture(main, &graph));
+        ggml_cuda_capture_count(-1);
         cudaGraphExec_t exec;
         CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
         CUDA_CHECK(cudaGraphDestroy(graph));
@@ -3912,65 +3919,16 @@ static void ggml_cuda_mul_mat_ms_i8p(ggml_backend_cuda_context & ctx, const ggml
     mmms_i8p_run(ctx, a, y, ne11_pad, mmms_type_bits(src0->type), src0_up ? mmms_type_bits(src0_up->type) : 0);
 }
 
-// the DRAM bandwidth of device id (bytes/s) from a device-to-device copy of max(64 MiB, 4*L2) on a stream of its own (also
-// possible while another stream is being captured); 0 if the buffers cannot be allocated
-static double mmms_measure_dram_bw(const int id, const size_t l2) {
-    const size_t nb = std::max<size_t>((size_t) 64 << 20, 4*l2);
-    char * a = nullptr;
-    char * b = nullptr;
-    if (cudaMalloc(&a, nb) != cudaSuccess || cudaMalloc(&b, nb) != cudaSuccess) {
-        (void) cudaGetLastError();
-        if (a) {
-            CUDA_CHECK(cudaFree(a));
-        }
-        return 0.0;
-    }
-    cudaStream_t st;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    cudaEvent_t e0, e1;
-    CUDA_CHECK(cudaEventCreate(&e0));
-    CUDA_CHECK(cudaEventCreate(&e1));
-    CUDA_CHECK(cudaMemsetAsync(a, 1, nb, st));
-    CUDA_CHECK(cudaMemcpyAsync(b, a, nb, cudaMemcpyDeviceToDevice, st));
-    float best = 1e30f;
-    for (int i = 0; i < 3; ++i) {
-        CUDA_CHECK(cudaEventRecord(e0, st));
-        CUDA_CHECK(cudaMemcpyAsync(i % 2 ? a : b, i % 2 ? b : a, nb, cudaMemcpyDeviceToDevice, st));
-        CUDA_CHECK(cudaEventRecord(e1, st));
-        CUDA_CHECK(cudaEventSynchronize(e1));
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
-        best = std::min(best, ms);
-    }
-    CUDA_CHECK(cudaEventDestroy(e0));
-    CUDA_CHECK(cudaEventDestroy(e1));
-    CUDA_CHECK(cudaStreamDestroy(st));
-    CUDA_CHECK(cudaFree(a));
-    CUDA_CHECK(cudaFree(b));
-    GGML_UNUSED(id);
-    return best > 0.0f ? 2.0*nb/(best*1e-3) : 0.0;
-}
-
 // Fused kernel or pipeline, for the 2D matmuls that both can run: the warp-specialized kernel (mul_mat_ms_c_i8w) up to
 // n = mmms_i8_fused_max_n(device) columns, the sliced pipeline above. Their costs per weight:
 //  - the pipeline decodes each weight once, but writes it as int8 to its ring and reads it back in the GEMM (2 bytes) and
-//    writes and reads the int32 sums (8 bytes per output, 8n/K per weight). While the ring (12 .. 44 MiB, mmms_i8p_pick)
-//    stays in L2 that round trip costs L2 bandwidth only; where it does not fit, it goes to DRAM;
+//    writes and reads the int32 sums (8 bytes per output, 8n/K per weight); cheap while the ring stays in L2;
 //  - the fused kernel never writes the weights, but decodes them once per column tile (256 columns, 128 up to n = 128) on
 //    producer warps next to the mma warps: SM cycles per weight and tile.
-// So with at least 48 MiB of L2 (the largest ring and its int32 sums stay in L2) never fused: RTX 4080 SUPER (64 MB) measured
-// the pipeline faster at every n (1.4 .. 1.8x on the 27B FFN shapes, strict harness). With less L2: fused up to the number of
-// column tiles T at which the fused kernel's extra decode passes cost as much as the round trip at DRAM speed; T is about
-// proportional to 1/B, B = DRAM bytes per SM cycle = bandwidth/(SMs*clock). Anchor: the GB10 (48 SMs, 24 MB L2, 273 GB/s
-// LPDDR5x, B ~ 2.3) measured the fused kernel faster at n = 512 (27B MS4.3 pp512 966 vs 910 t/s) and slower at 2048
-// (898 vs 1243 t/s), so T = 2 there. With two measured devices the rule is a step in B with bands a factor 1.5 wide around
-// that anchor (the GB10 stays at 512 whatever clock it reports, within that factor): B <= 3.4: n <= 512 fused (2 tiles),
-// B <= 6.8: n <= 256 (1 tile), above that never (DRAM fast per SM, e.g. HBM: the round trip costs less than the fused
-// kernel's slower decode).
-// Bandwidth: 2*memory clock*bus width (discrete GPUs); where that is missing or implausible, or the memory is shared with
-// the CPU (integrated, e.g. the GB10: its memory clock attribute need not be the LPDDR data rate), a timed device copy once.
-// Clock: the SM clock attribute (2 GHz if missing). GGML_CUDA_MMMS_INT8_FUSED_MAX_N=<n> overrides the rule (0: never fused,
-// e.g. 1000000: always). The choice is logged once per device.
+// Default, from measurements only: cc 12.1 (GB10 / RTX Spark, 24 MB L2, LPDDR5x): the fused kernel up to n = 512. Measured
+// on 27B MS4.3 (tok/s, fused / pipeline): n 256 1020 / 678, n 512 1030 / 978, n 768 1022 / 1154, n 1024 996 / 1159, n 2048
+// 965 / 1334. Elsewhere the pipeline (RTX 4080 SUPER, 64 MB L2: the pipeline was faster at every n, 1.4 .. 1.8x on the 27B
+// FFN shapes). GGML_CUDA_MMMS_INT8_FUSED_MAX_N=<n> overrides (0: never fused, e.g. 1000000: always). Logged once per device.
 static int64_t mmms_i8_fused_max_n(const int id) {
     static std::mutex mtx;
     static int64_t    nmax[GGML_CUDA_MAX_DEVICES];
@@ -3981,45 +3939,11 @@ static int64_t mmms_i8_fused_max_n(const int id) {
     }
     done[id] = true;
     const char * e = getenv("GGML_CUDA_MMMS_INT8_FUSED_MAX_N");
-    if (e != nullptr) {
-        nmax[id] = std::max<int64_t>(0, atoll(e));
-        GGML_LOG_INFO("%s: device %d: INT8 fused kernel up to n = %lld (GGML_CUDA_MMMS_INT8_FUSED_MAX_N), pipeline above\n", __func__,
-            id, (long long) nmax[id]);
-        return nmax[id];
-    }
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
-    int clk_khz = 0;
-    int mem_khz = 0;
-    int bus     = 0;
-    if (cudaDeviceGetAttribute(&clk_khz, cudaDevAttrClockRate, id) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, id) != cudaSuccess ||
-            cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, id) != cudaSuccess) {
-        (void) cudaGetLastError();
-    }
-    const size_t l2 = (size_t) std::max(prop.l2CacheSize, 0);
-    double bw = 2.0*mem_khz*1e3*bus/8.0;
-    const bool measure = prop.integrated != 0 || !(bw >= 20e9 && bw <= 20e12);
-    if (measure && l2 < ((size_t) 48 << 20)) {
-        bw = mmms_measure_dram_bw(id, l2);
-    }
-    const double clk = clk_khz > 0 ? clk_khz*1e3 : 2e9;
-    const double B   = bw/(prop.multiProcessorCount*clk);
-    int64_t n = 0;
-    const int cc = ggml_cuda_info().devices[id].cc;
-    if (cc != 1210) {
-        n = 0; // the fused kernel is the default only where it was measured faster (cc 12.1); elsewhere the pipeline
-    } else if (l2 >= ((size_t) 48 << 20) || bw <= 0.0) {
-        n = 0; // the ring stays in L2 (or the bandwidth is unknown): the pipeline, as measured on the RTX 4080 SUPER
-    } else {
-        n = B <= 3.4 ? 512 : B <= 6.8 ? 256 : 0;
-    }
-    nmax[id] = n;
-    GGML_LOG_INFO("%s: device %d (%s, cc %d.%d): L2 %.0f MiB, DRAM %.0f GB/s (%s), %d SMs at %.2f GHz: %.2f bytes per SM cycle -> INT8 "
-        "fused kernel up to n = %lld%s, pipeline above\n", __func__, id, prop.name, cc/100, (cc%100)/10, l2/1048576.0, bw*1e-9,
-        measure && l2 < ((size_t) 48 << 20) ? "measured" : "memory clock x bus width", prop.multiProcessorCount, clk*1e-9, B,
-        (long long) n, cc != 1210 ? " (fused by default only on cc 12.1, where it was measured)" : "");
-    return n;
+    const int   cc = ggml_cuda_info().devices[id].cc;
+    nmax[id] = e != nullptr ? std::max<int64_t>(0, atoll(e)) : cc == 1210 ? 512 : 0;
+    GGML_LOG_INFO("%s: device %d (cc %d.%d): INT8 fused kernel up to n = %lld, sliced pipeline above%s\n", __func__, id, cc/100,
+        (cc%100)/10, (long long) nmax[id], e != nullptr ? " (GGML_CUDA_MMMS_INT8_FUSED_MAX_N)" : "");
+    return nmax[id];
 }
 
 // the warp-specialized kernel bm x bn (rpt) of gate type k and up type k_up (0: no glu)

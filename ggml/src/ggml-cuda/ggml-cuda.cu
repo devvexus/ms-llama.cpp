@@ -993,6 +993,17 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+// the INT8 pipeline (mmms.cu) counts its own stream captures as ggml's are counted, so that no context is destroyed (cuBLAS
+// handles, memory) while one runs: +1 before cudaStreamBeginCapture, -1 after cudaStreamEndCapture
+void ggml_cuda_capture_count(const int delta) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+    if (delta > 0) {
+        ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+    } else if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+        ggml_cuda_lock_cv.notify_all();
+    }
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
