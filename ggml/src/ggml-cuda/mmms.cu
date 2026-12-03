@@ -3819,9 +3819,11 @@ static void mmms_i8_row_scales_launch(const ggml_tensor * w, float * s, cudaStre
 // Any other weight tensor (e.g. the copy of a host weight that the scheduler uploads into the compute buffer at every
 // evaluation with partial offload) gets its scales computed on the compute stream into pool memory (tmp) at every call: the
 // next upload would free a cached array while a captured ggml CUDA graph still reads it.
+// GGML_CUDA_MMMS_INT8_NO_SCALE_CACHE=1 (diagnostics): every tensor takes the per-call path (no cache, no separate stream).
 static const float * mmms_i8_weight_scales(ggml_backend_cuda_context & ctx, const ggml_tensor * w, ggml_cuda_pool_alloc<float> & tmp) {
     GGML_ASSERT(ggml_is_contiguous(w));
-    if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+    static const bool no_cache = getenv("GGML_CUDA_MMMS_INT8_NO_SCALE_CACHE") != nullptr && atoi(getenv("GGML_CUDA_MMMS_INT8_NO_SCALE_CACHE")) != 0;
+    if (no_cache || w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         float * s = tmp.alloc(2*ggml_nrows(w));
         mmms_i8_row_scales_launch(w, s, ctx.stream());
         return s;
