@@ -3480,7 +3480,12 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     std::lock_guard<std::mutex> lock(r.mtx);
 
     cudaStream_t main = ctx.stream();
-    cudaStream_t gs[3] = {main, r.sg[0], r.sg[1]};
+    // diagnostics: GGML_CUDA_MMMS_INT8_SERIAL=1 runs the decode, GEMMs and scaling of the pipeline all on the compute stream
+    // (no side streams); GGML_CUDA_MMMS_INT8_NO_DISCARD=1 skips the L2 discard of the dead ring slots and int32 sums
+    static const bool serial     = getenv("GGML_CUDA_MMMS_INT8_SERIAL") != nullptr && atoi(getenv("GGML_CUDA_MMMS_INT8_SERIAL")) != 0;
+    static const bool no_discard = getenv("GGML_CUDA_MMMS_INT8_NO_DISCARD") != nullptr && atoi(getenv("GGML_CUDA_MMMS_INT8_NO_DISCARD")) != 0;
+    cudaStream_t gs[3] = {main, serial ? main : r.sg[0], serial ? main : r.sg[1]};
+    cudaStream_t sd    = serial ? main : r.sd;
     const int ng = cfg.ng;
     const int nb = cfg.nb;
     const int gm = glu ? 2 : 1;
@@ -3606,12 +3611,12 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
 
     // fork
     CUDA_CHECK(cudaEventRecord(r.fork, main));
-    CUDA_CHECK(cudaStreamWaitEvent(r.sd, r.fork, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(sd, r.fork, 0));
     for (int q = 1; q < 3; ++q) {
         CUDA_CHECK(cudaStreamWaitEvent(gs[q], r.fork, 0));
     }
-    decode(sl[0], abuf, r.sd);
-    CUDA_CHECK(cudaEventRecord(r.ed[0], r.sd));
+    decode(sl[0], abuf, sd);
+    CUDA_CHECK(cudaEventRecord(r.ed[0], sd));
     for (int g = 0; g < S; ++g) {
         const slice & s = sl[g];
         const mmms_i8p_gemm & p = plan[g];
@@ -3638,14 +3643,14 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
         }
         if (g + 1 < S) {
             if (g + 1 - nb >= 0) {
-                CUDA_CHECK(cudaStreamWaitEvent(r.sd, r.eg[g + 1 - nb], 0)); // the ring slot is free
+                CUDA_CHECK(cudaStreamWaitEvent(sd, r.eg[g + 1 - nb], 0)); // the ring slot is free
             }
-            decode(sl[g + 1], abuf + (int64_t) ((g + 1) % nb)*slot_bytes, r.sd);
-            CUDA_CHECK(cudaEventRecord(r.ed[g + 1], r.sd));
+            decode(sl[g + 1], abuf + (int64_t) ((g + 1) % nb)*slot_bytes, sd);
+            CUDA_CHECK(cudaEventRecord(r.ed[g + 1], sd));
         }
     }
     // join
-    CUDA_CHECK(cudaEventRecord(r.join[0], r.sd));
+    CUDA_CHECK(cudaEventRecord(r.join[0], sd));
     CUDA_CHECK(cudaStreamWaitEvent(main, r.join[0], 0));
     for (int q = 1; q < 3; ++q) {
         CUDA_CHECK(cudaEventRecord(r.join[q], gs[q]));
@@ -3654,8 +3659,10 @@ static void mmms_i8p_run(ggml_backend_cuda_context & ctx, mmms_args a, const int
     // the ring slots (evict-last lines) and the int32 sums are dead: drop them from L2 without writing them back
     const int64_t nla = (int64_t) nb*slot_bytes/128;
     const int64_t nlc = (int64_t) (cfg.kslice ? 2*ldc_k*ne11_pad : ng*cslot)*sizeof(int)/128;
-    mmms_i8p_discard<<<(int) std::min<int64_t>((nla + 255)/256, 4*nsm), 256, 0, main>>>((char *) abuf, nla);
-    mmms_i8p_discard<<<(int) std::min<int64_t>((nlc + 255)/256, 4*nsm), 256, 0, main>>>((char *) cbuf, nlc);
+    if (!no_discard) {
+        mmms_i8p_discard<<<(int) std::min<int64_t>((nla + 255)/256, 4*nsm), 256, 0, main>>>((char *) abuf, nla);
+        mmms_i8p_discard<<<(int) std::min<int64_t>((nlc + 255)/256, 4*nsm), 256, 0, main>>>((char *) cbuf, nlc);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     if (use_graph) {
